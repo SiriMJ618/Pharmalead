@@ -43,13 +43,13 @@ const DEMO_ACCOUNTS = [
     label: 'Sales Rep — Oncology (Demo)',
     email: 'elena.vance@pharmalead.demo',
     role: 'Sales Representative',
-    detail: 'Elena Vance · North America East assigned leads & quotes',
+    detail: 'Elena Vance · Shimoga, India assigned leads & quotes',
   },
   {
     label: 'Sales Rep — Diagnostics (Demo)',
     email: 'marcus.chen@pharmalead.demo',
     role: 'Sales Representative',
-    detail: 'Marcus Chen · Asia-Pacific & Singapore assigned leads',
+    detail: 'Marcus Chen · Bangalore, India assigned leads',
   },
   {
     label: 'Lead Organisation (Demo)',

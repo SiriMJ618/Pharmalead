@@ -49,9 +49,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         headers,
       });
 
-      const data = await response.json().catch(() => ({}));
+      const contentType = response.headers.get('content-type') || '';
+      const isJson = contentType.includes('application/json');
+      const data = isJson ? await response.json().catch(() => null) : null;
       if (!response.ok) {
-        throw new Error(data.error || `Request failed (${response.status})`);
+        throw new Error(data?.error || `Request failed (${response.status})`);
+      }
+      if (!isJson || data === null) {
+        throw new Error('Unexpected response from server. Please refresh and try again.');
       }
       return data as T;
     },

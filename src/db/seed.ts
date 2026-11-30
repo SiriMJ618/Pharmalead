@@ -188,14 +188,14 @@ async function runIdempotentSeed(): Promise<void> {
     .values([
       {
         userId: repUser1.id,
-        territory: 'North America East',
+        territory: 'Shimoga, India',
         therapeuticExpertise: 'Oncology, Immunology, Cardiology',
         maxCapacity: 12,
         availabilityStatus: 'available',
       },
       {
         userId: repUser2.id,
-        territory: 'Asia-Pacific & Singapore',
+        territory: 'Bangalore, India',
         therapeuticExpertise: 'Molecular Diagnostics, Infectious Disease, Pulmonology',
         maxCapacity: 12,
         availabilityStatus: 'available',

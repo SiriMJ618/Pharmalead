@@ -23,11 +23,42 @@ function tokenize(raw: string): string[] {
     .filter(Boolean);
 }
 
-function territoryMatches(repTerritoryRaw: string, inquiryTerritoryRaw: string): boolean {
-  const repTokens = tokenize(repTerritoryRaw);
-  const inqNorm = inquiryTerritoryRaw.trim().toLowerCase();
-  if (!inqNorm || repTokens.length === 0) return false;
+function normalizeLocality(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/\bshivamogga\b/g, 'shimoga')
+    .replace(/\bbengaluru\b/g, 'bangalore')
+    .replace(/\bbanagalore\b/g, 'bangalore');
+}
 
+function territoryMatches(repTerritoryRaw: string, inquiryTerritoryRaw: string): boolean {
+  const repNorm = normalizeLocality(repTerritoryRaw);
+  const inqNorm = normalizeLocality(inquiryTerritoryRaw);
+  if (!inqNorm || !repNorm) return false;
+
+  if (repNorm === inqNorm) return true;
+
+  // Handle "City, Country" format without letting two different cities in the same country collide
+  const repParts = repNorm.split(',').map((p) => p.trim()).filter(Boolean);
+  const inqParts = inqNorm.split(',').map((p) => p.trim()).filter(Boolean);
+
+  if (repParts.length >= 2) {
+    const repCity = repParts[0];
+    const repCountry = repParts[repParts.length - 1];
+    const inqCity = inqParts[0];
+
+    if (inqNorm.includes(repCity) || repCity.includes(inqCity)) {
+      return true;
+    }
+    // Only match on country alone when the inquiry itself specifies only the country (no conflicting city)
+    if (inqParts.length === 1 && inqNorm === repCountry) {
+      return true;
+    }
+    return false;
+  }
+
+  const repTokens = tokenize(repNorm);
   if (repTokens.some((tok) => tok === inqNorm || tok.includes(inqNorm) || inqNorm.includes(tok))) {
     return true;
   }

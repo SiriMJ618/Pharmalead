@@ -135,25 +135,28 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
         }>('/api/manager/overview'),
         apiFetch<{ notifications: NotificationItem[] }>('/api/notifications'),
       ]);
-      setLeads(mgrRes.leads);
-      setReps(mgrRes.representatives);
-      setProducts(mgrRes.products || []);
-      setScoringConfig(mgrRes.scoringConfig ?? null);
-      setEmailServiceConfigured(Boolean(mgrRes.emailServiceConfigured));
-      setQuotations(mgrRes.quotations);
-      setApprovals(mgrRes.approvals);
-      setAnalytics(mgrRes.analytics);
-      setNotifications(notifRes.notifications);
+      const nextLeads = Array.isArray(mgrRes?.leads) ? mgrRes.leads : [];
+      const nextReps = Array.isArray(mgrRes?.representatives) ? mgrRes.representatives : [];
+      const nextProducts = Array.isArray(mgrRes?.products) ? mgrRes.products : [];
+      setLeads(nextLeads);
+      setReps(nextReps);
+      setProducts(nextProducts);
+      setScoringConfig(mgrRes?.scoringConfig ?? null);
+      setEmailServiceConfigured(Boolean(mgrRes?.emailServiceConfigured));
+      setQuotations(Array.isArray(mgrRes?.quotations) ? mgrRes.quotations : []);
+      setApprovals(Array.isArray(mgrRes?.approvals) ? mgrRes.approvals : []);
+      setAnalytics(mgrRes?.analytics ?? null);
+      setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
       const nextDrafts: Record<number, { price: string; cost: string }> = {};
-      for (const p of mgrRes.products || []) {
+      for (const p of nextProducts) {
         nextDrafts[p.id] = {
           price: p.verifiedSellingPrice != null ? String(p.verifiedSellingPrice) : '',
           cost: p.verifiedUnitCost != null ? String(p.verifiedUnitCost) : '',
         };
       }
       setPricingDrafts(nextDrafts);
-      if (mgrRes.representatives[0] && !selectedRepId) {
-        setSelectedRepId(String(mgrRes.representatives[0].id));
+      if (nextReps[0] && !selectedRepId) {
+        setSelectedRepId(String(nextReps[0].id));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load manager overview.');

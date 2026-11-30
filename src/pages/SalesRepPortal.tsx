@@ -115,16 +115,17 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
         apiFetch<{ notifications: NotificationItem[] }>('/api/notifications'),
       ]);
 
-      setAssignedLeads(dashRes.assignedLeads);
-      setInquiries(dashRes.inquiries);
-      setFollowUps(dashRes.followUps);
-      setStockEnquiries(dashRes.stockEnquiries);
-      setQuotations(dashRes.quotations);
-      setProducts(prodRes.products);
-      setNotifications(notifRes.notifications);
+      const nextAssignedLeads = Array.isArray(dashRes?.assignedLeads) ? dashRes.assignedLeads : [];
+      setAssignedLeads(nextAssignedLeads);
+      setInquiries(Array.isArray(dashRes?.inquiries) ? dashRes.inquiries : []);
+      setFollowUps(Array.isArray(dashRes?.followUps) ? dashRes.followUps : []);
+      setStockEnquiries(Array.isArray(dashRes?.stockEnquiries) ? dashRes.stockEnquiries : []);
+      setQuotations(Array.isArray(dashRes?.quotations) ? dashRes.quotations : []);
+      setProducts(Array.isArray(prodRes?.products) ? prodRes.products : []);
+      setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
 
-      if (dashRes.assignedLeads[0]) {
-        const firstId = dashRes.assignedLeads[0].leadId;
+      if (nextAssignedLeads[0]) {
+        const firstId = nextAssignedLeads[0].leadId;
         setSelectedLeadId((prev) => prev ?? firstId);
         setTaskForm((s) => ({ ...s, leadId: s.leadId || String(firstId) }));
         setStockForm((s) => ({ ...s, leadId: s.leadId || String(firstId) }));

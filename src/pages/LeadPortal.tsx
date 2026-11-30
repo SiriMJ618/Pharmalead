@@ -59,8 +59,8 @@ const CHAT_STEPS: {
   {
     key: 'territory',
     prompt: 'Which delivery territory or region should fulfill this request?',
-    placeholder: 'e.g. North America East, Asia-Pacific & Singapore',
-    quickOptions: ['North America East', 'Asia-Pacific & Singapore', 'Europe West'],
+    placeholder: 'e.g. Shimoga, India or Bangalore, India',
+    quickOptions: ['Shimoga, India', 'Bangalore, India'],
   },
   {
     key: 'quantity',
@@ -105,7 +105,7 @@ export function LeadPortal({ user, onLogout }: LeadPortalProps) {
     productCategory: 'Oncology Biologics',
     productInterest: '',
     therapeuticArea: 'Oncology',
-    territory: user.organisation?.territory || 'North America East',
+    territory: user.organisation?.territory || 'Shimoga, India',
     quantity: '100',
     unit: 'Vials (100mg)',
     purchaseIntent: 'budget_approved',
@@ -138,9 +138,9 @@ export function LeadPortal({ user, onLogout }: LeadPortalProps) {
         apiFetch<{ products: ProductItem[] }>('/api/products'),
         apiFetch<{ notifications: NotificationItem[] }>('/api/notifications'),
       ]);
-      setInquiries(inqRes.inquiries);
-      setProducts(prodRes.products);
-      setNotifications(notifRes.notifications);
+      setInquiries(Array.isArray(inqRes?.inquiries) ? inqRes.inquiries : []);
+      setProducts(Array.isArray(prodRes?.products) ? prodRes.products : []);
+      setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load portal data.');
     } finally {
