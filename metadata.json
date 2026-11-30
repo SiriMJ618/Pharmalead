@@ -1,0 +1,6 @@
+{
+  "name": "PharmaLead AI",
+  "description": "AI-powered lead qualification, intelligent assignment, and opportunity management platform for pharmaceutical and life sciences companies.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
