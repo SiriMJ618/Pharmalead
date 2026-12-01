@@ -60,18 +60,18 @@ export const SCORING_CONFIG = {
     warmMin: 50,
   },
   grossProfitBands: [
-    { min: 100000, points: 40, label: 'Tier 1 (>= $100,000 est. gross profit)' },
-    { min: 50000, points: 34, label: 'Tier 2 ($50,000–$99,999 est. gross profit)' },
-    { min: 20000, points: 26, label: 'Tier 3 ($20,000–$49,999 est. gross profit)' },
-    { min: 5000, points: 18, label: 'Tier 4 ($5,000–$19,999 est. gross profit)' },
-    { min: 1, points: 10, label: 'Tier 5 (< $5,000 est. gross profit)' },
+    { min: 100000, points: 40, label: 'Tier 1 (>= ₹1,00,000 est. gross profit)' },
+    { min: 50000, points: 34, label: 'Tier 2 (₹50,000–₹99,999 est. gross profit)' },
+    { min: 20000, points: 26, label: 'Tier 3 (₹20,000–₹49,999 est. gross profit)' },
+    { min: 5000, points: 18, label: 'Tier 4 (₹5,000–₹19,999 est. gross profit)' },
+    { min: 1, points: 10, label: 'Tier 5 (< ₹5,000 est. gross profit)' },
   ],
   orderValueProxyBands: [
-    { min: 250000, points: 40, label: 'Proxy Tier 1 (>= $250,000 est. order value)' },
-    { min: 100000, points: 33, label: 'Proxy Tier 2 ($100,000–$249,999 est. order value)' },
-    { min: 40000, points: 25, label: 'Proxy Tier 3 ($40,000–$99,999 est. order value)' },
-    { min: 10000, points: 17, label: 'Proxy Tier 4 ($10,000–$39,999 est. order value)' },
-    { min: 1, points: 9, label: 'Proxy Tier 5 (< $10,000 est. order value)' },
+    { min: 250000, points: 40, label: 'Proxy Tier 1 (>= ₹2,50,000 est. order value)' },
+    { min: 100000, points: 33, label: 'Proxy Tier 2 (₹1,00,000–₹2,49,999 est. order value)' },
+    { min: 40000, points: 25, label: 'Proxy Tier 3 (₹40,000–₹99,999 est. order value)' },
+    { min: 10000, points: 17, label: 'Proxy Tier 4 (₹10,000–₹39,999 est. order value)' },
+    { min: 1, points: 9, label: 'Proxy Tier 5 (< ₹10,000 est. order value)' },
   ],
   quantityBands: [
     { min: 500, points: 10, label: 'Bulk institutional volume (>= 500 units)' },
@@ -230,7 +230,7 @@ export function calculateLeadScore(input: LeadScoringInput): ScoreBreakdown {
       let matched = SCORING_CONFIG.grossProfitBands[SCORING_CONFIG.grossProfitBands.length - 1];
       if (estimatedGrossProfit <= 0) {
         bpScore = 4;
-        bpBasisLabel = `Verified gross profit ($${estimatedGrossProfit.toLocaleString()}) — margin <= $0 (4/40)`;
+        bpBasisLabel = `Verified gross profit (₹${estimatedGrossProfit.toLocaleString('en-IN')}) — margin <= ₹0 (4/40)`;
       } else {
         for (const band of SCORING_CONFIG.grossProfitBands) {
           if (estimatedGrossProfit >= band.min) {
@@ -239,7 +239,7 @@ export function calculateLeadScore(input: LeadScoringInput): ScoreBreakdown {
           }
         }
         bpScore = matched.points;
-        bpBasisLabel = `${matched.label} — $${estimatedGrossProfit.toLocaleString()} est. profit (${bpScore}/40)`;
+        bpBasisLabel = `${matched.label} — ₹${estimatedGrossProfit.toLocaleString('en-IN')} est. profit (${bpScore}/40)`;
       }
     } else {
       bpStatus = 'order_value_proxy';
@@ -281,11 +281,11 @@ export function calculateLeadScore(input: LeadScoringInput): ScoreBreakdown {
     );
   } else if (bpStatus === 'gross_profit_verified') {
     explanationParts.push(
-      `${category} (${total}/100) driven by $${estimatedGrossProfit!.toLocaleString()} est. gross profit (${bpScore}/40)`
+      `${category} (${total}/100) driven by ₹${estimatedGrossProfit!.toLocaleString('en-IN')} est. gross profit (${bpScore}/40)`
     );
   } else {
     explanationParts.push(
-      `${category} (${total}/100) using $${estimatedOrderValue!.toLocaleString()} order-value proxy (${bpScore}/40)`
+      `${category} (${total}/100) using ₹${estimatedOrderValue!.toLocaleString('en-IN')} order-value proxy (${bpScore}/40)`
     );
   }
   explanationParts.push(

@@ -58,6 +58,18 @@ const DEMO_ACCOUNTS = [
     detail: 'Aarav Mehta · Mumbai, India assigned leads',
   },
   {
+    label: 'Sales Rep — Shimoga (Demo)',
+    email: 'vani@pharmalead.demo',
+    role: 'Sales Representative',
+    detail: 'Vani · Shimoga, India assigned leads',
+  },
+  {
+    label: 'Sales Rep — Bangalore (Demo)',
+    email: 'rohan.kulkarni@pharmalead.demo',
+    role: 'Sales Representative',
+    detail: 'Rohan Kulkarni · Bangalore, India assigned leads',
+  },
+  {
     label: 'Lead Organisation (Demo)',
     email: 'procurement@meridianhospital.demo',
     role: 'Lead (Hospital)',

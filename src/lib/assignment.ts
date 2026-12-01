@@ -173,3 +173,239 @@ export function getAssignmentEmailDeliveryStatus(): 'email_not_configured' | 'pe
   const configured = Boolean(process.env.SMTP_HOST?.trim() && process.env.SMTP_FROM?.trim());
   return configured ? 'pending' : 'email_not_configured';
 }
+
+export interface EmergencyLeadInput {
+  leadId: number;
+  assignmentId: number;
+  leadName: string;
+  orgId: number;
+  orgName: string;
+  inquiryId: number | null;
+  referenceCode: string | null;
+  territory: string;
+  therapeuticArea: string;
+  productCategory: string;
+  productInterest: string | null;
+  qualificationScore: number | null;
+  scoreCategory: string | null;
+  opportunityStage: string;
+  previousRepId: number;
+  previousRepName: string;
+  previousRepTerritory: string;
+}
+
+export interface EmergencyPlannedLead {
+  leadId: number;
+  assignmentId: number;
+  leadName: string;
+  orgId: number;
+  orgName: string;
+  inquiryId: number | null;
+  referenceCode: string | null;
+  territory: string;
+  therapeuticArea: string;
+  productCategory: string;
+  productInterest: string | null;
+  qualificationScore: number | null;
+  priority: 'Hot' | 'Warm' | 'Cold' | 'Unscored';
+  opportunityStage: string;
+  previousRepId: number;
+  previousRepName: string;
+  previousRepTerritory: string;
+  recommendedRepId: number | null;
+  recommendedRepName: string | null;
+  recommendedRepTerritory: string | null;
+  recommendedMatchScore: number | null;
+  recommendationReason: string;
+  canAutoReassign: boolean;
+}
+
+export interface EmergencyProjectedWorkload {
+  id: number;
+  fullName: string;
+  territory: string;
+  therapeuticExpertise: string;
+  availabilityStatus: string;
+  maxCapacity: number;
+  currentActiveLeads: number;
+  recommendedIncomingLeads: number;
+  projectedActiveLeads: number;
+  remainingCapacityAfter: number;
+}
+
+function normalizePriorityCategory(
+  scoreCategory: string | null | undefined,
+  qualificationScore: number | null | undefined
+): 'Hot' | 'Warm' | 'Cold' | 'Unscored' {
+  if (scoreCategory === 'Hot' || scoreCategory === 'Warm' || scoreCategory === 'Cold') {
+    return scoreCategory;
+  }
+  if (typeof qualificationScore === 'number' && Number.isFinite(qualificationScore)) {
+    if (qualificationScore >= 75) return 'Hot';
+    if (qualificationScore >= 45) return 'Warm';
+    return 'Cold';
+  }
+  return 'Unscored';
+}
+
+function priorityRank(priority: 'Hot' | 'Warm' | 'Cold' | 'Unscored'): number {
+  switch (priority) {
+    case 'Hot':
+      return 0;
+    case 'Warm':
+      return 1;
+    case 'Cold':
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+function explainNoMatch(params: {
+  territory: string;
+  therapeuticArea: string;
+  previousRepId: number;
+  candidates: RepCandidate[];
+  projectedWorkload: Map<number, number>;
+}): string {
+  const territoryReps = params.candidates.filter(
+    (c) => c.id !== params.previousRepId && territoryMatches(c.territory, params.territory)
+  );
+  if (territoryReps.length === 0) {
+    return `No other representative covers territory "${params.territory}". Recommend placing in Unassigned Queue or selecting a manual backup representative.`;
+  }
+  const availableTerritoryReps = territoryReps.filter(
+    (c) => c.isActive && c.availabilityStatus === 'available'
+  );
+  if (availableTerritoryReps.length === 0) {
+    return `All other representatives covering "${params.territory}" are currently on leave or unavailable. Recommend placing in Unassigned Queue.`;
+  }
+  const underCapacity = availableTerritoryReps.filter(
+    (c) => (params.projectedWorkload.get(c.id) ?? c.activeLeadCount) < c.maxCapacity
+  );
+  if (underCapacity.length === 0) {
+    return `All available representatives in "${params.territory}" have reached maximum workload capacity. Recommend placing in Unassigned Queue.`;
+  }
+  return `No eligible available representative matched territory "${params.territory}" and therapeutic area "${params.therapeuticArea}" within capacity limits.`;
+}
+
+/**
+ * Prioritizes affected leads (Hot -> Warm -> Cold, highest score first) and computes
+ * capacity-aware intelligent reassignment recommendations using selectEligibleRepresentative.
+ */
+export function planEmergencyReassignments(params: {
+  affectedLeads: EmergencyLeadInput[];
+  candidates: RepCandidate[];
+  orgHistoryRepIdsByOrg: Map<number, Set<number>>;
+}): {
+  plannedLeads: EmergencyPlannedLead[];
+  priorityCounts: { Hot: number; Warm: number; Cold: number; Unscored: number };
+  projectedWorkloads: EmergencyProjectedWorkload[];
+} {
+  const sortedInputs = [...params.affectedLeads].sort((a, b) => {
+    const pA = priorityRank(normalizePriorityCategory(a.scoreCategory, a.qualificationScore));
+    const pB = priorityRank(normalizePriorityCategory(b.scoreCategory, b.qualificationScore));
+    if (pA !== pB) return pA - pB;
+    const scoreA = a.qualificationScore ?? -1;
+    const scoreB = b.qualificationScore ?? -1;
+    if (scoreB !== scoreA) return scoreB - scoreA;
+    return a.leadId - b.leadId;
+  });
+
+  const projectedWorkload = new Map<number, number>();
+  const incomingCount = new Map<number, number>();
+  for (const rep of params.candidates) {
+    projectedWorkload.set(rep.id, rep.activeLeadCount);
+    incomingCount.set(rep.id, 0);
+  }
+
+  const priorityCounts = { Hot: 0, Warm: 0, Cold: 0, Unscored: 0 };
+  const plannedLeads: EmergencyPlannedLead[] = [];
+
+  for (const item of sortedInputs) {
+    const priority = normalizePriorityCategory(item.scoreCategory, item.qualificationScore);
+    priorityCounts[priority] += 1;
+
+    const existingOrgRepIds = params.orgHistoryRepIdsByOrg.get(item.orgId) ?? new Set<number>();
+
+    // Exclude the outgoing representative and pass live projected workloads to respect maxCapacity
+    const eligibleCandidates: RepCandidate[] = params.candidates
+      .filter((c) => c.id !== item.previousRepId)
+      .map((c) => ({
+        ...c,
+        activeLeadCount: projectedWorkload.get(c.id) ?? c.activeLeadCount,
+      }));
+
+    const match = selectEligibleRepresentative({
+      territory: item.territory,
+      therapeuticArea: item.therapeuticArea,
+      productCategory: item.productCategory,
+      candidates: eligibleCandidates,
+      existingOrgRepIds,
+    });
+
+    if (match.assignedRep) {
+      const targetId = match.assignedRep.id;
+      const beforeLoad = projectedWorkload.get(targetId) ?? match.assignedRep.activeLeadCount;
+      projectedWorkload.set(targetId, beforeLoad + 1);
+      incomingCount.set(targetId, (incomingCount.get(targetId) ?? 0) + 1);
+
+      const cleanReason = match.reason.replace(
+        /^Auto-assigned by chatbot routing to /,
+        'Recommended for emergency handover to '
+      );
+
+      plannedLeads.push({
+        ...item,
+        priority,
+        recommendedRepId: match.assignedRep.id,
+        recommendedRepName: match.assignedRep.fullName,
+        recommendedRepTerritory: match.assignedRep.territory,
+        recommendedMatchScore: match.matchScore,
+        recommendationReason: cleanReason,
+        canAutoReassign: true,
+      });
+    } else {
+      const reason = explainNoMatch({
+        territory: item.territory,
+        therapeuticArea: item.therapeuticArea,
+        previousRepId: item.previousRepId,
+        candidates: params.candidates,
+        projectedWorkload,
+      });
+
+      plannedLeads.push({
+        ...item,
+        priority,
+        recommendedRepId: null,
+        recommendedRepName: null,
+        recommendedRepTerritory: null,
+        recommendedMatchScore: null,
+        recommendationReason: reason,
+        canAutoReassign: false,
+      });
+    }
+  }
+
+  const projectedWorkloads: EmergencyProjectedWorkload[] = params.candidates
+    .filter((c) => c.isActive && c.availabilityStatus === 'available')
+    .map((c) => {
+      const incoming = incomingCount.get(c.id) ?? 0;
+      const projected = c.activeLeadCount + incoming;
+      return {
+        id: c.id,
+        fullName: c.fullName,
+        territory: c.territory,
+        therapeuticExpertise: c.therapeuticExpertise,
+        availabilityStatus: c.availabilityStatus,
+        maxCapacity: c.maxCapacity,
+        currentActiveLeads: c.activeLeadCount,
+        recommendedIncomingLeads: incoming,
+        projectedActiveLeads: projected,
+        remainingCapacityAfter: Math.max(0, c.maxCapacity - projected),
+      };
+    });
+
+  return { plannedLeads, priorityCounts, projectedWorkloads };
+}
+

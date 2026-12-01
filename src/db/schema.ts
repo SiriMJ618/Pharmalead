@@ -83,7 +83,7 @@ export const representatives = pgTable('representatives', {
   territory: text('territory').notNull(),
   therapeuticExpertise: text('therapeutic_expertise').notNull(),
   maxCapacity: integer('max_capacity').notNull().default(15),
-  availabilityStatus: text('availability_status').notNull().default('available'), // 'available' | 'busy' | 'away'
+  availabilityStatus: text('availability_status').notNull().default('available'), // 'available' | 'on_leave' | 'unavailable'
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -167,6 +167,32 @@ export const assignments = pgTable('assignments', {
   emailDeliveryStatus: text('email_delivery_status').notNull().default('email_not_configured'), // 'email_not_configured' | 'pending' | 'sent'
   notes: text('notes'),
   assignedAt: timestamp('assigned_at').defaultNow().notNull(),
+});
+
+export const emergencyReassignments = pgTable('emergency_reassignments', {
+  id: serial('id').primaryKey(),
+  leadId: integer('lead_id')
+    .references(() => leads.id)
+    .notNull(),
+  inquiryId: integer('inquiry_id').references(() => inquiries.id),
+  previousRepresentativeId: integer('previous_representative_id')
+    .references(() => representatives.id)
+    .notNull(),
+  newRepresentativeId: integer('new_representative_id').references(() => representatives.id),
+  recommendedRepresentativeId: integer('recommended_representative_id').references(
+    () => representatives.id
+  ),
+  leadScore: integer('lead_score'),
+  leadPriority: text('lead_priority').notNull().default('Unscored'), // 'Hot' | 'Warm' | 'Cold' | 'Unscored'
+  decision: text('decision').notNull(), // 'approved_recommendation' | 'manual_override' | 'moved_to_unassigned'
+  reason: text('reason').notNull(),
+  managerNotes: text('manager_notes'),
+  decidedByUserId: integer('decided_by_user_id')
+    .references(() => users.id)
+    .notNull(),
+  assignmentId: integer('assignment_id').references(() => assignments.id),
+  isDemoScenario: boolean('is_demo_scenario').notNull().default(false),
+  reassignedAt: timestamp('reassigned_at').defaultNow().notNull(),
 });
 
 export const followUps = pgTable('follow_ups', {

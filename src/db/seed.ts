@@ -156,7 +156,7 @@ async function runIdempotentSeed(): Promise<void> {
     .returning();
 
   // Seed Staff Demo Accounts (passwordHash null until claimed on first login or via env)
-  const [managerUser, repUser1, repUser2, repUser3] = await db
+  const [managerUser, repUser1, repUser2, repUser3, repUser4, repUser5] = await db
     .insert(users)
     .values([
       {
@@ -187,10 +187,24 @@ async function runIdempotentSeed(): Promise<void> {
         passwordHash: null,
         isDemo: true,
       },
+      {
+        roleId: repRoleId,
+        fullName: 'Vani',
+        email: 'vani@pharmalead.demo',
+        passwordHash: null,
+        isDemo: true,
+      },
+      {
+        roleId: repRoleId,
+        fullName: 'Rohan Kulkarni',
+        email: 'rohan.kulkarni@pharmalead.demo',
+        passwordHash: null,
+        isDemo: true,
+      },
     ])
     .returning();
 
-  const [rep1, rep2, rep3] = await db
+  const [rep1, rep2, rep3, rep4, rep5] = await db
     .insert(representatives)
     .values([
       {
@@ -211,6 +225,20 @@ async function runIdempotentSeed(): Promise<void> {
         userId: repUser3.id,
         territory: 'Mumbai, India',
         therapeuticExpertise: 'Cardiology, Oncology, Hospital Anti-Infectives',
+        maxCapacity: 12,
+        availabilityStatus: 'available',
+      },
+      {
+        userId: repUser4.id,
+        territory: 'Shimoga, India',
+        therapeuticExpertise: 'Oncology, Immunology, Cardiology',
+        maxCapacity: 12,
+        availabilityStatus: 'available',
+      },
+      {
+        userId: repUser5.id,
+        territory: 'Bangalore, India',
+        therapeuticExpertise: 'Cardiology, Molecular Diagnostics, Infectious Disease',
         maxCapacity: 12,
         availabilityStatus: 'available',
       },

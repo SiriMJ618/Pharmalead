@@ -3,6 +3,7 @@ import { ClipboardList, MessageSquare, Send, CheckCircle2 } from 'lucide-react';
 import { PortalShell, type PortalNavItem } from '../components/PortalShell';
 import { useAuth } from '../context/AuthContext';
 import type {
+  LeadApprovedRequestItem,
   LeadInquiryItem,
   NotificationItem,
   ProductItem,
@@ -18,6 +19,15 @@ interface ChatMessage {
   id: string;
   sender: 'assistant' | 'user';
   text: string;
+}
+
+function formatInr(amount: number | null | undefined): string | null {
+  if (typeof amount !== 'number' || !Number.isFinite(amount)) return null;
+  return new Intl.NumberFormat('en-IN', {
+    style: 'currency',
+    currency: 'INR',
+    maximumFractionDigits: 2,
+  }).format(amount);
 }
 
 const CHAT_STEPS: {
@@ -91,6 +101,7 @@ export function LeadPortal({ user, onLogout }: LeadPortalProps) {
   const { apiFetch } = useAuth();
   const [activeTab, setActiveTab] = useState<'assistant' | 'inquiries'>('assistant');
   const [inquiries, setInquiries] = useState<LeadInquiryItem[]>([]);
+  const [approvedRequests, setApprovedRequests] = useState<LeadApprovedRequestItem[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -134,11 +145,15 @@ export function LeadPortal({ user, onLogout }: LeadPortalProps) {
     setError(null);
     try {
       const [inqRes, prodRes, notifRes] = await Promise.all([
-        apiFetch<{ inquiries: LeadInquiryItem[] }>('/api/lead/inquiries'),
+        apiFetch<{
+          inquiries: LeadInquiryItem[];
+          approvedRequests?: LeadApprovedRequestItem[];
+        }>('/api/lead/inquiries'),
         apiFetch<{ products: ProductItem[] }>('/api/products'),
         apiFetch<{ notifications: NotificationItem[] }>('/api/notifications'),
       ]);
       setInquiries(Array.isArray(inqRes?.inquiries) ? inqRes.inquiries : []);
+      setApprovedRequests(Array.isArray(inqRes?.approvedRequests) ? inqRes.approvedRequests : []);
       setProducts(Array.isArray(prodRes?.products) ? prodRes.products : []);
       setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
     } catch (err) {
@@ -378,6 +393,83 @@ export function LeadPortal({ user, onLogout }: LeadPortalProps) {
           </div>
         </div>
       </section>
+
+      {approvedRequests.length > 0 && (
+        <section
+          role="status"
+          aria-live="polite"
+          className="mb-6 rounded-xl bg-emerald-50 border border-emerald-200 p-5"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="font-display font-semibold text-base text-emerald-950">
+                  {approvedRequests.length === 1
+                    ? 'Your request has been approved by our Commercial Manager'
+                    : `${approvedRequests.length} of your requests have been approved by our Commercial Manager`}
+                </h2>
+                <p className="text-sm text-emerald-900 mt-1">
+                  Good news — your organisation&apos;s commercial request has been reviewed and
+                  approved. Our sales representative will follow up with you regarding final
+                  delivery and quotation steps.
+                </p>
+
+                <div className="mt-3 space-y-2">
+                  {approvedRequests.map((reqItem) => (
+                    <div
+                      key={reqItem.quotationId}
+                      className="bg-white/90 border border-emerald-200 rounded-lg px-4 py-3 text-sm"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-semibold text-slate-900">
+                          {reqItem.productSummary}
+                          <span className="font-normal text-slate-600">
+                            {' '}
+                            · {reqItem.requestedQuantity.toLocaleString()}{' '}
+                            {reqItem.unit || 'units'}
+                          </span>
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {formatInr(reqItem.approvedTotalAmount) && (
+                            <span className="font-mono-tabular text-xs font-bold text-slate-900 bg-slate-100 border border-slate-200 px-2.5 py-0.5 rounded">
+                              Total Amount: {formatInr(reqItem.approvedTotalAmount)}
+                            </span>
+                          )}
+                          <span className="font-mono-tabular text-xs font-semibold text-emerald-800 bg-emerald-100 border border-emerald-200 px-2 py-0.5 rounded">
+                            Approved · {reqItem.quotationNumber}
+                          </span>
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-1">
+                        {reqItem.inquiryReferenceCode
+                          ? `Inquiry ${reqItem.inquiryReferenceCode} · `
+                          : ''}
+                        {reqItem.territory ? `${reqItem.territory} · ` : ''}
+                        {formatInr(reqItem.approvedTotalAmount)
+                          ? `Total: ${formatInr(reqItem.approvedTotalAmount)} · `
+                          : 'Total Amount: Pending Verification · '}
+                        Approved on {new Date(reqItem.approvedAt).toLocaleDateString()} · Terms:{' '}
+                        {reqItem.proposedTerms}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {activeTab !== 'inquiries' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('inquiries')}
+                className="px-4 py-2 text-xs font-medium text-emerald-900 bg-white border border-emerald-300 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start"
+              >
+                View My Inquiries
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {error && (
         <div
@@ -828,12 +920,38 @@ export function LeadPortal({ user, onLogout }: LeadPortalProps) {
                         </p>
                       </td>
                       <td className="py-3.5 px-4 align-top">
-                        <span className="font-medium text-blue-700 capitalize">
-                          {inq.status.replace(/_/g, ' ')}
-                        </span>
-                        <p className="text-xs text-slate-500 capitalize mt-0.5">
-                          Stage: {inq.leadStage.replace(/_/g, ' ')}
-                        </p>
+                        {inq.approvalStatus === 'approved' ? (
+                          <div>
+                            <span className="inline-flex items-center gap-1 font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded text-xs">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                              Request Approved
+                            </span>
+                            {inq.approvedQuotationNumber && (
+                              <p className="font-mono-tabular text-xs text-slate-600 mt-1">
+                                Ref: {inq.approvedQuotationNumber}
+                              </p>
+                            )}
+                            {formatInr(inq.approvedTotalAmount) && (
+                              <p className="font-mono-tabular text-xs font-semibold text-slate-900 mt-0.5">
+                                Total: {formatInr(inq.approvedTotalAmount)}
+                              </p>
+                            )}
+                            {inq.approvedAt && (
+                              <p className="font-mono-tabular text-xs text-slate-500 mt-0.5">
+                                Approved {new Date(inq.approvedAt).toLocaleDateString()}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <div>
+                            <span className="font-medium text-blue-700 capitalize">
+                              {inq.status.replace(/_/g, ' ')}
+                            </span>
+                            <p className="text-xs text-slate-500 capitalize mt-0.5">
+                              Stage: {inq.leadStage.replace(/_/g, ' ')}
+                            </p>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   ))}

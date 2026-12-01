@@ -8,18 +8,22 @@ import {
   Package,
   Pencil,
   Plus,
+  ShieldAlert,
   Users,
 } from 'lucide-react';
 import { PortalShell, type PortalNavItem } from '../components/PortalShell';
 import { useAuth } from '../context/AuthContext';
 import type {
   ApprovalRecord,
+  EmergencyAffectedLead,
+  EmergencyReassignmentOverview,
   ManagerLeadItem,
   ManagerRepSummary,
   ManagerStockVerificationItem,
   NotificationItem,
   ProductItem,
   QuotationItem,
+  RepresentativeAvailabilityStatus,
   ScoringConfigSummary,
   SessionUser,
   StockVerificationStatus,
@@ -36,6 +40,8 @@ interface ManagerAnalytics {
   duplicateAlerts: number;
   pendingQuotations: number;
   pendingStockVerifications?: number;
+  onLeaveRepsCount?: number;
+  emergencyAffectedLeadsCount?: number;
   stageCounts: Record<string, number>;
   scoreCategoryCounts?: {
     Hot: number;
@@ -79,16 +85,57 @@ function getVerificationStatusBadge(status: StockVerificationStatus | string) {
   }
 }
 
+function getAvailabilityBadge(status: string) {
+  switch (status) {
+    case 'on_leave':
+      return {
+        label: 'On Leave',
+        className: 'bg-red-50 text-red-800 border-red-200',
+      };
+    case 'unavailable':
+      return {
+        label: 'Unavailable',
+        className: 'bg-amber-50 text-amber-800 border-amber-300',
+      };
+    default:
+      return {
+        label: 'Available',
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+  }
+}
+
+function getPriorityBadge(priority: string) {
+  switch (priority) {
+    case 'Hot':
+      return 'bg-red-50 text-red-800 border-red-200';
+    case 'Warm':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+    case 'Cold':
+      return 'bg-slate-100 text-slate-700 border-slate-200';
+    default:
+      return 'bg-slate-100 text-slate-600 border-slate-200';
+  }
+}
+
 export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
   const { apiFetch } = useAuth();
   const [activeTab, setActiveTab] = useState<
-    'leads' | 'catalog' | 'verifications' | 'reps' | 'duplicates' | 'quotations' | 'analytics'
+    | 'leads'
+    | 'catalog'
+    | 'verifications'
+    | 'emergency'
+    | 'reps'
+    | 'duplicates'
+    | 'quotations'
+    | 'analytics'
   >('leads');
 
   const [leads, setLeads] = useState<ManagerLeadItem[]>([]);
   const [reps, setReps] = useState<ManagerRepSummary[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [stockVerifications, setStockVerifications] = useState<ManagerStockVerificationItem[]>([]);
+  const [emergencyData, setEmergencyData] = useState<EmergencyReassignmentOverview | null>(null);
   const [scoringConfig, setScoringConfig] = useState<ScoringConfigSummary | null>(null);
   const [emailServiceConfigured, setEmailServiceConfigured] = useState(false);
   const [quotations, setQuotations] = useState<QuotationItem[]>([]);
@@ -99,6 +146,8 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
     duplicateAlerts: 0,
     pendingQuotations: 0,
     pendingStockVerifications: 0,
+    onLeaveRepsCount: 0,
+    emergencyAffectedLeadsCount: 0,
     stageCounts: {},
   });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -115,9 +164,13 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
     Record<number, { price: string; cost: string }>
   >({});
 
-  // Quotation & Stock Verification decision state
+  // Quotation, Stock Verification & Emergency Reassignment decision state
   const [decisionComments, setDecisionComments] = useState<Record<number, string>>({});
   const [verificationComments, setVerificationComments] = useState<Record<number, string>>({});
+  const [emergencyTargetDraft, setEmergencyTargetDraft] = useState<Record<number, string>>({});
+  const [emergencyNotesDraft, setEmergencyNotesDraft] = useState<Record<number, string>>({});
+  const [updatingRepId, setUpdatingRepId] = useState<number | null>(null);
+  const [executingEmergency, setExecutingEmergency] = useState(false);
 
   // Lead filters
   const [stageFilter, setStageFilter] = useState<string>('all');
@@ -160,6 +213,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
           representatives: ManagerRepSummary[];
           products: ProductItem[];
           stockVerifications: ManagerStockVerificationItem[];
+          emergencyReassignment?: EmergencyReassignmentOverview;
           scoringConfig?: ScoringConfigSummary;
           emailServiceConfigured: boolean;
           quotations: QuotationItem[];
@@ -174,10 +228,12 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
       const nextStockVerifications = Array.isArray(mgrRes?.stockVerifications)
         ? mgrRes.stockVerifications
         : [];
+      const nextEmergency = mgrRes?.emergencyReassignment ?? null;
       setLeads(nextLeads);
       setReps(nextReps);
       setProducts(nextProducts);
       setStockVerifications(nextStockVerifications);
+      setEmergencyData(nextEmergency);
       setScoringConfig(mgrRes?.scoringConfig ?? null);
       setEmailServiceConfigured(Boolean(mgrRes?.emailServiceConfigured));
       setQuotations(Array.isArray(mgrRes?.quotations) ? mgrRes.quotations : []);
@@ -189,6 +245,8 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
           duplicateAlerts: 0,
           pendingQuotations: 0,
           pendingStockVerifications: 0,
+          onLeaveRepsCount: 0,
+          emergencyAffectedLeadsCount: 0,
           stageCounts: {},
         }
       );
@@ -201,8 +259,20 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
         };
       }
       setPricingDrafts(nextDrafts);
-      if (nextReps[0] && !selectedRepId) {
-        setSelectedRepId(String(nextReps[0].id));
+      if (nextEmergency?.affectedLeads) {
+        setEmergencyTargetDraft((prev) => {
+          const updated = { ...prev };
+          for (const item of nextEmergency.affectedLeads) {
+            if (updated[item.leadId] === undefined) {
+              updated[item.leadId] = item.recommendedRepId ? String(item.recommendedRepId) : '';
+            }
+          }
+          return updated;
+        });
+      }
+      const firstAvailableRep = nextReps.find((r) => r.availabilityStatus === 'available') ?? nextReps[0];
+      if (firstAvailableRep && !selectedRepId) {
+        setSelectedRepId(String(firstAvailableRep.id));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load manager overview.');
@@ -470,6 +540,133 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
     }
   };
 
+  const handleUpdateRepAvailability = async (
+    repId: number,
+    availabilityStatus: RepresentativeAvailabilityStatus
+  ) => {
+    setUpdatingRepId(repId);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        representative: { fullName: string; availabilityStatus: string };
+        affectedActiveLeadCount: number;
+      }>(`/api/manager/representatives/${repId}/availability`, {
+        method: 'PATCH',
+        body: JSON.stringify({ availabilityStatus }),
+      });
+      const label = getAvailabilityBadge(res.representative.availabilityStatus).label;
+      setFeedback(
+        availabilityStatus === 'on_leave'
+          ? `${res.representative.fullName} marked On Leave and excluded from future lead assignments (${res.affectedActiveLeadCount} active lead(s) preserved and queued for manager emergency reassignment review).`
+          : `${res.representative.fullName} availability updated to ${label}.`
+      );
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update representative availability.');
+    } finally {
+      setUpdatingRepId(null);
+    }
+  };
+
+  const handleExecuteEmergencyDecision = async (
+    leadItem: EmergencyAffectedLead,
+    action: 'approve_recommended' | 'manual_select' | 'move_to_unassigned'
+  ) => {
+    setExecutingEmergency(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const targetStr = emergencyTargetDraft[leadItem.leadId] ?? '';
+      const targetRepresentativeId =
+        action === 'approve_recommended'
+          ? leadItem.recommendedRepId
+          : action === 'manual_select'
+          ? Number(targetStr)
+          : null;
+
+      if (action === 'manual_select' && (!targetRepresentativeId || !Number.isInteger(targetRepresentativeId))) {
+        setError('Please select an eligible available representative before applying manual reassignment.');
+        setExecutingEmergency(false);
+        return;
+      }
+
+      const res = await apiFetch<{
+        results: Array<{ status: string; message: string }>;
+      }>('/api/manager/emergency-reassignment/execute', {
+        method: 'POST',
+        body: JSON.stringify({
+          decisions: [
+            {
+              leadId: leadItem.leadId,
+              action,
+              targetRepresentativeId,
+              managerNotes: (emergencyNotesDraft[leadItem.leadId] || '').trim(),
+              isDemoScenario: true,
+            },
+          ],
+        }),
+      });
+
+      const firstResult = res.results?.[0];
+      if (firstResult?.status === 'error') {
+        setError(firstResult.message);
+      } else {
+        setFeedback(firstResult?.message || 'Emergency reassignment recorded.');
+        setEmergencyNotesDraft((prev) => ({ ...prev, [leadItem.leadId]: '' }));
+      }
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to execute emergency reassignment.');
+    } finally {
+      setExecutingEmergency(false);
+    }
+  };
+
+  const handleApproveAllRecommended = async () => {
+    const recommendedItems = (emergencyData?.affectedLeads ?? []).filter(
+      (item) => item.canAutoReassign && item.recommendedRepId !== null
+    );
+    if (recommendedItems.length === 0) return;
+
+    setExecutingEmergency(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await apiFetch<{
+        results: Array<{ status: string; message: string }>;
+      }>('/api/manager/emergency-reassignment/execute', {
+        method: 'POST',
+        body: JSON.stringify({
+          decisions: recommendedItems.map((item) => ({
+            leadId: item.leadId,
+            action: 'approve_recommended',
+            targetRepresentativeId: item.recommendedRepId,
+            managerNotes: (emergencyNotesDraft[item.leadId] || '').trim(),
+            isDemoScenario: true,
+          })),
+        }),
+      });
+      const okCount = (res.results || []).filter((r) => r.status === 'reassigned').length;
+      const errMsgs = (res.results || [])
+        .filter((r) => r.status === 'error')
+        .map((r) => r.message);
+      if (okCount > 0) {
+        setFeedback(
+          `Approved and reassigned ${okCount} lead(s) in Hot → Warm → Cold priority order. Newly assigned representatives have been notified.`
+        );
+      }
+      if (errMsgs.length > 0) {
+        setError(errMsgs.join(' '));
+      }
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to approve recommended reassignments.');
+    } finally {
+      setExecutingEmergency(false);
+    }
+  };
+
   const duplicateLeads = leads.filter((l) => l.duplicateFlag);
   const unassignedLeadsList = leads.filter((l) => !l.assignedRepId);
   const filteredLeads = leads.filter((l) => {
@@ -496,6 +693,15 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
       label: 'Stock & Pricing Verification Requests',
       icon: <ClipboardCheck className="w-4 h-4" />,
       badgeCount: analytics.pendingStockVerifications ?? 0,
+    },
+    {
+      id: 'emergency',
+      label: 'Emergency Reassignment',
+      icon: <ShieldAlert className="w-4 h-4" />,
+      badgeCount:
+        analytics.emergencyAffectedLeadsCount ??
+        emergencyData?.summary.awaitingReassignmentCount ??
+        0,
     },
     {
       id: 'reps',
@@ -661,12 +867,17 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                   onChange={(e) => setSelectedRepId(e.target.value)}
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
-                  {reps.map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.fullName} — {r.territory} ({r.activeLeadCount}/{r.maxCapacity} active,{' '}
-                      {r.availabilityStatus})
-                    </option>
-                  ))}
+                  {reps.map((r) => {
+                    const isEligible =
+                      r.availabilityStatus === 'available' && r.activeLeadCount < r.maxCapacity;
+                    return (
+                      <option key={r.id} value={r.id} disabled={!isEligible}>
+                        {r.fullName} — {r.territory} ({r.activeLeadCount}/{r.maxCapacity} active,{' '}
+                        {getAvailabilityBadge(r.availabilityStatus).label}
+                        {!isEligible ? ' — Ineligible' : ''})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
               <div className="flex-1">
@@ -783,9 +994,9 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                                 </p>
                                 {lead.estimatedOrderValue !== null && (
                                   <p className="text-[11px] font-mono-tabular text-slate-600">
-                                    Value: ${lead.estimatedOrderValue.toLocaleString()}
+                                    Value: ₹{lead.estimatedOrderValue.toLocaleString('en-IN')}
                                     {lead.estimatedGrossProfit !== null
-                                      ? ` · Profit: $${lead.estimatedGrossProfit.toLocaleString()}`
+                                      ? ` · Profit: ₹${lead.estimatedGrossProfit.toLocaleString('en-IN')}`
                                       : ''}
                                   </p>
                                 )}
@@ -1076,7 +1287,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
               </div>
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Demo Unit Selling Price ($)
+                  Demo Unit Selling Price (₹)
                 </label>
                 <input
                   type="number"
@@ -1092,7 +1303,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
               </div>
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Internal Unit Cost ($ · Staff Only)
+                  Internal Unit Cost (₹ · Staff Only)
                 </label>
                 <input
                   type="number"
@@ -1216,7 +1427,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                 </div>
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
-                    Demo Selling Price ($)
+                    Demo Selling Price (₹)
                   </label>
                   <input
                     type="number"
@@ -1232,7 +1443,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                 </div>
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">
-                    Internal Unit Cost ($ · Staff Only)
+                    Internal Unit Cost (₹ · Staff Only)
                   </label>
                   <input
                     type="number"
@@ -1277,8 +1488,8 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                     <th className="py-3 px-4">Product &amp; Formulation</th>
                     <th className="py-3 px-4">SKU &amp; Unit of Sale</th>
                     <th className="py-3 px-4 text-right">Demo Stock</th>
-                    <th className="py-3 px-4 text-right">Demo Price ($)</th>
-                    <th className="py-3 px-4 text-right">Internal Cost ($ · Staff)</th>
+                    <th className="py-3 px-4 text-right">Demo Price (₹)</th>
+                    <th className="py-3 px-4 text-right">Internal Cost (₹ · Staff)</th>
                     <th className="py-3 px-4">Last Updated</th>
                     <th className="py-3 px-4 text-right">Edit</th>
                   </tr>
@@ -1307,7 +1518,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                       <td className="py-3.5 px-4 align-top text-right font-mono-tabular">
                         {p.availableStockQuantity !== null && p.availableStockQuantity !== undefined ? (
                           <span className="font-medium text-slate-900">
-                            {p.availableStockQuantity.toLocaleString()}
+                            {p.availableStockQuantity.toLocaleString('en-IN')}
                           </span>
                         ) : (
                           <span className="text-xs text-amber-700 font-sans">Pending verification</span>
@@ -1316,7 +1527,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                       <td className="py-3.5 px-4 align-top text-right font-mono-tabular">
                         {p.verifiedSellingPrice !== null && p.verifiedSellingPrice !== undefined ? (
                           <span className="font-medium text-slate-900">
-                            ${p.verifiedSellingPrice.toLocaleString()}
+                            ₹{p.verifiedSellingPrice.toLocaleString('en-IN')}
                           </span>
                         ) : (
                           <span className="text-xs text-amber-700 font-sans">Pending verification</span>
@@ -1324,7 +1535,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                       </td>
                       <td className="py-3.5 px-4 align-top text-right font-mono-tabular text-slate-700">
                         {p.verifiedUnitCost !== null && p.verifiedUnitCost !== undefined ? (
-                          <span>${p.verifiedUnitCost.toLocaleString()}</span>
+                          <span>₹{p.verifiedUnitCost.toLocaleString('en-IN')}</span>
                         ) : (
                           <span className="text-xs text-slate-400 font-sans">Not set</span>
                         )}
@@ -1460,13 +1671,13 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                         <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
                           {reqItem.demoUnitSellingPrice !== null &&
                           reqItem.demoUnitSellingPrice !== undefined
-                            ? `$${reqItem.demoUnitSellingPrice.toLocaleString()}`
+                            ? `₹${reqItem.demoUnitSellingPrice.toLocaleString('en-IN')}`
                             : 'Pending Verification'}
                         </p>
                         {reqItem.estimatedOrderValue !== null &&
                           reqItem.estimatedOrderValue !== undefined && (
                             <p className="text-[10px] text-slate-500 font-mono-tabular mt-0.5">
-                              Est. Total: ${reqItem.estimatedOrderValue.toLocaleString()}
+                              Est. Total: ₹{reqItem.estimatedOrderValue.toLocaleString('en-IN')}
                             </p>
                           )}
                       </div>
@@ -1561,15 +1772,510 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
             </div>
           )}
         </section>
+      ) : activeTab === 'emergency' ? (
+        <div className="space-y-6">
+          {/* Demo Scenario Clarity Notice & Emergency KPI Strip */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display font-semibold text-base text-slate-900">
+                  Emergency Lead Reassignment Dashboard
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Manage sudden representative leave, prioritize affected Hot → Warm → Cold leads,
+                  review intelligent recommendations, and approve reassignments without losing lead
+                  history.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
+                Demo Scenario · Live PostgreSQL Records
+              </span>
+            </div>
+
+            <div className="px-6 py-3 bg-amber-50/60 border-b border-amber-200 text-xs text-amber-900">
+              <strong>Demo Data Notice:</strong> Leave simulations use existing demo representative
+              and lead records in PostgreSQL (no fabricated live business data). Existing
+              assignments are never silently overwritten — every reassignment requires explicit
+              Commercial Manager approval.
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-6 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Reps On Leave</p>
+                <p className="mt-1 font-mono-tabular font-bold text-2xl text-red-700">
+                  {emergencyData?.summary.onLeaveRepCount ?? 0}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Affected Leads</p>
+                <p className="mt-1 font-mono-tabular font-bold text-2xl text-slate-900">
+                  {emergencyData?.summary.affectedLeadsCount ?? 0}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Priority Mix</p>
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px] font-mono-tabular font-semibold">
+                  <span className="px-1.5 py-0.5 rounded bg-red-50 text-red-800 border border-red-200">
+                    Hot: {emergencyData?.priorityCounts.Hot ?? 0}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200">
+                    Warm: {emergencyData?.priorityCounts.Warm ?? 0}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                    Cold: {emergencyData?.priorityCounts.Cold ?? 0}
+                  </span>
+                </div>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Awaiting Reassignment</p>
+                <p className="mt-1 font-mono-tabular font-bold text-2xl text-amber-700">
+                  {emergencyData?.summary.awaitingReassignmentCount ?? 0}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Successfully Reassigned</p>
+                <p className="mt-1 font-mono-tabular font-bold text-2xl text-emerald-700">
+                  {emergencyData?.summary.successfullyReassignedCount ?? 0}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Moved to Unassigned</p>
+                <p className="mt-1 font-mono-tabular font-bold text-2xl text-blue-700">
+                  {emergencyData?.summary.movedToUnassignedCount ?? 0}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Representative Availability Controls */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h3 className="font-display font-semibold text-base text-slate-900">
+                Representative Availability Controls
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Marking a representative as On Leave immediately excludes them from all future lead
+                assignments while preserving their existing leads and assignment history for review
+                below.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-200">
+              {reps.map((rep) => {
+                const badge = getAvailabilityBadge(rep.availabilityStatus);
+                return (
+                  <div
+                    key={rep.id}
+                    className="px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-semibold text-slate-900">{rep.fullName}</p>
+                        <span
+                          className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                        <span className="text-xs font-mono-tabular text-slate-600">
+                          {rep.activeLeadCount}/{rep.maxCapacity} active leads
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        {rep.territory} · {rep.therapeuticExpertise} · {rep.email}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <label
+                        htmlFor={`emerg-avail-${rep.id}`}
+                        className="text-xs text-slate-600"
+                      >
+                        Status:
+                      </label>
+                      <select
+                        id={`emerg-avail-${rep.id}`}
+                        disabled={updatingRepId === rep.id}
+                        value={rep.availabilityStatus}
+                        onChange={(e) =>
+                          handleUpdateRepAvailability(
+                            rep.id,
+                            e.target.value as RepresentativeAvailabilityStatus
+                          )
+                        }
+                        className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white disabled:opacity-50"
+                      >
+                        <option value="available">Available</option>
+                        <option value="on_leave">On Leave</option>
+                        <option value="unavailable">Unavailable</option>
+                      </select>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Affected Leads Queue (Hot -> Warm -> Cold) with Manager Approval */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display font-semibold text-base text-slate-900">
+                  Affected Leads Awaiting Manager Approval (Prioritized Hot → Warm → Cold)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Recommendations use territory compatibility, therapeutic expertise, workload
+                  headroom, and existing organisation relationships.
+                </p>
+              </div>
+              {(emergencyData?.affectedLeads ?? []).some((i) => i.canAutoReassign) && (
+                <button
+                  type="button"
+                  disabled={executingEmergency}
+                  onClick={handleApproveAllRecommended}
+                  className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg whitespace-nowrap"
+                >
+                  Approve All Recommended Reassignments
+                </button>
+              )}
+            </div>
+
+            {!emergencyData || emergencyData.affectedLeads.length === 0 ? (
+              <div className="p-8 text-sm text-slate-500">
+                No active leads are currently awaiting emergency reassignment. Mark one or more
+                representatives as <strong>On Leave</strong> above to review affected leads.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {emergencyData.affectedLeads.map((item) => {
+                  const eligibleManualReps = reps.filter(
+                    (r) =>
+                      r.id !== item.previousRepId &&
+                      r.availabilityStatus === 'available' &&
+                      r.activeLeadCount < r.maxCapacity
+                  );
+                  const draftTarget = emergencyTargetDraft[item.leadId] ?? '';
+
+                  return (
+                    <div key={item.leadId} className="p-6 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${getPriorityBadge(
+                                item.priority
+                              )}`}
+                            >
+                              {item.priority} Priority
+                            </span>
+                            <span className="font-mono-tabular text-xs font-semibold text-blue-700">
+                              {item.qualificationScore !== null
+                                ? `Score ${item.qualificationScore}/100`
+                                : 'Unscored'}
+                            </span>
+                            <span className="font-mono-tabular text-xs text-slate-600">
+                              Inquiry #{item.inquiryId ?? '—'}
+                              {item.referenceCode ? ` (${item.referenceCode})` : ''}
+                            </span>
+                          </div>
+                          <h4 className="text-base font-semibold text-slate-900 mt-1">
+                            {item.orgName}{' '}
+                            <span className="font-normal text-sm text-slate-600">
+                              · Lead Contact: {item.leadName}
+                            </span>
+                          </h4>
+                          <p className="text-xs text-slate-600 mt-0.5">
+                            Territory: <span className="font-medium">{item.territory}</span> ·
+                            Therapeutic Area:{' '}
+                            <span className="font-medium">{item.therapeuticArea}</span>
+                            {item.productInterest ? ` · Product: ${item.productInterest}` : ''}
+                          </p>
+                          <p className="text-xs text-red-700 mt-1">
+                            Previous Representative (On Leave):{' '}
+                            <span className="font-semibold">{item.previousRepName}</span> (
+                            {item.previousRepTerritory})
+                          </p>
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          {item.canAutoReassign && item.recommendedRepName ? (
+                            <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-left">
+                              <p className="text-[11px] text-emerald-700 font-medium">
+                                Recommended Representative
+                              </p>
+                              <p className="text-sm font-semibold text-emerald-950">
+                                {item.recommendedRepName}
+                              </p>
+                              <p className="text-[11px] font-mono-tabular text-emerald-800">
+                                Match {item.recommendedMatchScore}/100 · {item.recommendedRepTerritory}
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-left">
+                              <p className="text-[11px] text-amber-800 font-medium">
+                                No Automatic Territory Match
+                              </p>
+                              <p className="text-xs font-semibold text-amber-950">
+                                Unassigned Queue Recommended
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                        <span className="font-semibold text-slate-900">Routing Assessment: </span>
+                        {item.recommendationReason}
+                      </div>
+
+                      {/* Manager Decision Controls */}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <label
+                            htmlFor={`emerg-target-${item.leadId}`}
+                            className="block font-medium text-slate-700 mb-1"
+                          >
+                            Select Eligible Available Representative (Manual Override)
+                          </label>
+                          <select
+                            id={`emerg-target-${item.leadId}`}
+                            value={draftTarget}
+                            onChange={(e) =>
+                              setEmergencyTargetDraft((prev) => ({
+                                ...prev,
+                                [item.leadId]: e.target.value,
+                              }))
+                            }
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                          >
+                            <option value="">-- Choose an eligible available representative --</option>
+                            {eligibleManualReps.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.fullName} — {r.territory} ({r.activeLeadCount}/{r.maxCapacity}{' '}
+                                active) · {r.therapeuticExpertise}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label
+                            htmlFor={`emerg-note-${item.leadId}`}
+                            className="block font-medium text-slate-700 mb-1"
+                          >
+                            Manager Decision Note (Recorded in Audit History)
+                          </label>
+                          <input
+                            id={`emerg-note-${item.leadId}`}
+                            type="text"
+                            value={emergencyNotesDraft[item.leadId] || ''}
+                            onChange={(e) =>
+                              setEmergencyNotesDraft((prev) => ({
+                                ...prev,
+                                [item.leadId]: e.target.value,
+                              }))
+                            }
+                            placeholder="Optional handover instructions or escalation note..."
+                            className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                        {item.canAutoReassign && item.recommendedRepId && (
+                          <button
+                            type="button"
+                            disabled={executingEmergency}
+                            onClick={() =>
+                              handleExecuteEmergencyDecision(item, 'approve_recommended')
+                            }
+                            className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg"
+                          >
+                            Approve Recommended ({item.recommendedRepName})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={executingEmergency || !draftTarget}
+                          onClick={() => handleExecuteEmergencyDecision(item, 'manual_select')}
+                          className="px-4 py-2 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 disabled:opacity-50 rounded-lg"
+                        >
+                          Assign Selected Representative
+                        </button>
+                        <button
+                          type="button"
+                          disabled={executingEmergency}
+                          onClick={() => handleExecuteEmergencyDecision(item, 'move_to_unassigned')}
+                          className="px-4 py-2 text-xs font-medium text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-300 disabled:opacity-50 rounded-lg"
+                        >
+                          Move to Unassigned Queue
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Available Representative Workload After Reassignment */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h3 className="font-display font-semibold text-base text-slate-900">
+                Available Representative Workload After Reassignment
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Projected caseload for available representatives if all recommended reassignments
+                above are approved. Representatives on leave or at capacity are excluded.
+              </p>
+            </div>
+            <div className="divide-y divide-slate-200">
+              {!emergencyData || emergencyData.projectedWorkloads.length === 0 ? (
+                <div className="p-6 text-sm text-slate-500">
+                  No representatives are currently marked Available.
+                </div>
+              ) : (
+                emergencyData.projectedWorkloads.map((w) => {
+                  const pct = Math.min(
+                    100,
+                    Math.round((w.projectedActiveLeads / Math.max(1, w.maxCapacity)) * 100)
+                  );
+                  return (
+                    <div
+                      key={w.id}
+                      className="px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                    >
+                      <div className="flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-semibold text-slate-900">{w.fullName}</p>
+                          <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                            Available
+                          </span>
+                          {w.recommendedIncomingLeads > 0 && (
+                            <span className="px-2 py-0.5 text-[11px] font-mono-tabular font-semibold rounded bg-blue-50 text-blue-700 border border-blue-200">
+                              +{w.recommendedIncomingLeads} recommended
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 mt-0.5">
+                          {w.territory} · {w.therapeuticExpertise}
+                        </p>
+                      </div>
+                      <div className="w-full md:w-72">
+                        <div className="flex items-center justify-between text-xs mb-1">
+                          <span className="text-slate-600">
+                            Current: <strong className="font-mono-tabular">{w.currentActiveLeads}</strong> →
+                            Projected: <strong className="font-mono-tabular">{w.projectedActiveLeads}</strong> /{' '}
+                            {w.maxCapacity}
+                          </span>
+                          <span className="font-mono-tabular text-slate-500">
+                            {w.remainingCapacityAfter} free
+                          </span>
+                        </div>
+                        <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                          <div
+                            className="h-full bg-blue-700 rounded-full transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Emergency Reassignment Audit History */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h3 className="font-display font-semibold text-base text-slate-900">
+                Emergency Reassignment Audit History
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Immutable PostgreSQL log recording previous representative, new representative,
+                reassignment date, lead score, priority, reason, and manager decision.
+              </p>
+            </div>
+            {!emergencyData || emergencyData.auditHistory.length === 0 ? (
+              <div className="p-6 text-sm text-slate-500">
+                No emergency reassignments have been recorded yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {emergencyData.auditHistory.map((log) => (
+                  <div key={log.id} className="px-6 py-4 space-y-1.5 text-xs">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${getPriorityBadge(
+                            log.leadPriority
+                          )}`}
+                        >
+                          {log.leadPriority}
+                          {log.leadScore !== null ? ` (${log.leadScore}/100)` : ''}
+                        </span>
+                        <span className="font-semibold text-slate-900">
+                          {log.orgName} ({log.leadName})
+                        </span>
+                        {log.referenceCode && (
+                          <span className="font-mono-tabular text-blue-700">
+                            {log.referenceCode}
+                          </span>
+                        )}
+                        {log.isDemoScenario && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
+                            DEMO SCENARIO
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono-tabular text-slate-500">
+                        {new Date(log.reassignedAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <p className="text-slate-800">
+                      <span className="font-medium text-red-700">{log.previousRepName}</span> →{' '}
+                      {log.newRepName ? (
+                        <span className="font-semibold text-emerald-800">{log.newRepName}</span>
+                      ) : (
+                        <span className="font-semibold text-amber-800">Unassigned Queue</span>
+                      )}{' '}
+                      · Decision:{' '}
+                      <span className="capitalize font-medium">
+                        {log.decision.replace(/_/g, ' ')}
+                      </span>{' '}
+                      · By {log.decidedByName}
+                    </p>
+                    <p className="text-slate-600">{log.reason}</p>
+                    {log.managerNotes && (
+                      <p className="text-slate-700">
+                        <span className="font-medium">Manager Note: </span>
+                        {log.managerNotes}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
       ) : activeTab === 'reps' ? (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-          <div className="px-6 py-4 border-b border-slate-200">
-            <h2 className="font-display font-semibold text-base text-slate-900">
-              Assigned Representatives &amp; Workload
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Territory coverage, therapeutic expertise, and live active caseload capacity.
-            </p>
+          <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display font-semibold text-base text-slate-900">
+                Assigned Representatives, Availability &amp; Workload
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Territory coverage, therapeutic expertise, availability status, and live active
+                caseload capacity.
+              </p>
+            </div>
+            {(analytics.onLeaveRepsCount ?? 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('emergency')}
+                className="px-3.5 py-2 text-xs font-medium text-red-800 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg"
+              >
+                Open Emergency Reassignment ({analytics.emergencyAffectedLeadsCount ?? 0} affected)
+              </button>
+            )}
           </div>
           <div className="divide-y divide-slate-200">
             {reps.map((rep) => {
@@ -1577,13 +2283,16 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                 100,
                 Math.round((rep.activeLeadCount / Math.max(1, rep.maxCapacity)) * 100)
               );
+              const badge = getAvailabilityBadge(rep.availabilityStatus);
               return (
                 <div key={rep.id} className="p-6 flex flex-col md:flex-row md:items-center gap-6">
                   <div className="flex-1">
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <p className="text-base font-semibold text-slate-900">{rep.fullName}</p>
-                      <span className="text-xs font-medium text-emerald-700 capitalize">
-                        {rep.availabilityStatus}
+                      <span
+                        className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${badge.className}`}
+                      >
+                        {badge.label}
                       </span>
                     </div>
                     <p className="text-xs text-slate-500 mt-0.5">{rep.email}</p>
@@ -1592,18 +2301,44 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                       {rep.therapeuticExpertise}
                     </p>
                   </div>
-                  <div className="w-full md:w-64">
-                    <div className="flex items-center justify-between text-xs mb-1.5">
-                      <span className="text-slate-600">Active Workload</span>
-                      <span className="font-mono-tabular font-semibold text-slate-900">
-                        {rep.activeLeadCount} / {rep.maxCapacity} leads ({pct}%)
-                      </span>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-4">
+                    <div>
+                      <label
+                        htmlFor={`rep-avail-${rep.id}`}
+                        className="block text-[11px] font-medium text-slate-600 mb-1"
+                      >
+                        Availability Status
+                      </label>
+                      <select
+                        id={`rep-avail-${rep.id}`}
+                        disabled={updatingRepId === rep.id}
+                        value={rep.availabilityStatus}
+                        onChange={(e) =>
+                          handleUpdateRepAvailability(
+                            rep.id,
+                            e.target.value as RepresentativeAvailabilityStatus
+                          )
+                        }
+                        className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-lg bg-white disabled:opacity-50"
+                      >
+                        <option value="available">Available</option>
+                        <option value="on_leave">On Leave</option>
+                        <option value="unavailable">Unavailable</option>
+                      </select>
                     </div>
-                    <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
-                      <div
-                        className="h-full bg-blue-700 rounded-full"
-                        style={{ width: `${pct}%` }}
-                      />
+                    <div className="w-full sm:w-56">
+                      <div className="flex items-center justify-between text-xs mb-1.5">
+                        <span className="text-slate-600">Active Workload</span>
+                        <span className="font-mono-tabular font-semibold text-slate-900">
+                          {rep.activeLeadCount} / {rep.maxCapacity} leads ({pct}%)
+                        </span>
+                      </div>
+                      <div className="h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                        <div
+                          className="h-full bg-blue-700 rounded-full"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -1688,7 +2423,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                               {' '}
                               · Demo Unit Price{' '}
                               <span className="font-mono-tabular font-medium">
-                                ${q.matchedUnitPrice.toLocaleString()}
+                                ₹{q.matchedUnitPrice.toLocaleString('en-IN')}
                               </span>
                             </>
                           )}
@@ -1697,7 +2432,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                               {' '}
                               · Est. Order Value{' '}
                               <span className="font-mono-tabular font-semibold text-slate-900">
-                                ${q.estimatedOrderValue.toLocaleString()}
+                                ₹{q.estimatedOrderValue.toLocaleString('en-IN')}
                               </span>
                             </>
                           )}{' '}
@@ -1848,8 +2583,8 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                   <tr className="border-b border-slate-200 bg-slate-50 text-xs font-medium text-slate-600">
                     <th className="py-3 px-4">Product</th>
                     <th className="py-3 px-4">Source Status</th>
-                    <th className="py-3 px-4">Verified Unit Price ($)</th>
-                    <th className="py-3 px-4">Verified Unit Cost ($)</th>
+                    <th className="py-3 px-4">Verified Unit Price (₹)</th>
+                    <th className="py-3 px-4">Verified Unit Cost (₹)</th>
                     <th className="py-3 px-4 text-right">Update</th>
                   </tr>
                 </thead>

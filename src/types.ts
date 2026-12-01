@@ -137,6 +137,25 @@ export interface LeadInquiryItem {
   nlpExtractionStatus: string;
   createdAt: string;
   leadStage: string;
+  approvalStatus?: 'approved' | 'pending_approval' | 'rejected' | 'info_requested' | null;
+  approvedQuotationNumber?: string | null;
+  approvedAt?: string | null;
+  proposedTerms?: string | null;
+  approvedTotalAmount?: number | null;
+}
+
+export interface LeadApprovedRequestItem {
+  quotationId: number;
+  quotationNumber: string;
+  inquiryId: number | null;
+  inquiryReferenceCode: string | null;
+  productSummary: string;
+  requestedQuantity: number;
+  unit: string | null;
+  territory: string | null;
+  proposedTerms: string;
+  approvedTotalAmount: number | null;
+  approvedAt: string;
 }
 
 export interface CatalogMatchResult {
@@ -389,3 +408,91 @@ export interface ApprovalRecord {
   decidedAt: string;
   reviewerName: string;
 }
+
+export type RepresentativeAvailabilityStatus = 'available' | 'on_leave' | 'unavailable';
+
+export interface EmergencyAffectedLead {
+  leadId: number;
+  assignmentId: number;
+  leadName: string;
+  orgId: number;
+  orgName: string;
+  inquiryId: number | null;
+  referenceCode: string | null;
+  territory: string;
+  therapeuticArea: string;
+  productCategory: string;
+  productInterest: string | null;
+  qualificationScore: number | null;
+  priority: 'Hot' | 'Warm' | 'Cold' | 'Unscored';
+  opportunityStage: string;
+  previousRepId: number;
+  previousRepName: string;
+  previousRepTerritory: string;
+  recommendedRepId: number | null;
+  recommendedRepName: string | null;
+  recommendedRepTerritory: string | null;
+  recommendedMatchScore: number | null;
+  recommendationReason: string;
+  canAutoReassign: boolean;
+}
+
+export interface EmergencyProjectedRepWorkload {
+  id: number;
+  fullName: string;
+  email: string;
+  territory: string;
+  therapeuticExpertise: string;
+  availabilityStatus: RepresentativeAvailabilityStatus | string;
+  maxCapacity: number;
+  currentActiveLeads: number;
+  recommendedIncomingLeads: number;
+  projectedActiveLeads: number;
+  remainingCapacityAfter: number;
+}
+
+export interface EmergencyReassignmentAuditItem {
+  id: number;
+  leadId: number;
+  inquiryId: number | null;
+  referenceCode: string | null;
+  leadName: string;
+  orgName: string;
+  territory: string;
+  therapeuticArea: string;
+  previousRepresentativeId: number;
+  previousRepName: string;
+  newRepresentativeId: number | null;
+  newRepName: string | null;
+  recommendedRepresentativeId: number | null;
+  recommendedRepName: string | null;
+  leadScore: number | null;
+  leadPriority: string;
+  decision: 'approved_recommendation' | 'manual_override' | 'moved_to_unassigned' | string;
+  reason: string;
+  managerNotes: string | null;
+  decidedByName: string;
+  isDemoScenario: boolean;
+  reassignedAt: string;
+}
+
+export interface EmergencyReassignmentOverview {
+  onLeaveReps: ManagerRepSummary[];
+  affectedLeads: EmergencyAffectedLead[];
+  priorityCounts: {
+    Hot: number;
+    Warm: number;
+    Cold: number;
+    Unscored: number;
+  };
+  summary: {
+    onLeaveRepCount: number;
+    affectedLeadsCount: number;
+    awaitingReassignmentCount: number;
+    successfullyReassignedCount: number;
+    movedToUnassignedCount: number;
+  };
+  projectedWorkloads: EmergencyProjectedRepWorkload[];
+  auditHistory: EmergencyReassignmentAuditItem[];
+}
+

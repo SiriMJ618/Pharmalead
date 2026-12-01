@@ -4,6 +4,7 @@ import { db } from '../db/index.ts';
 import {
   approvals,
   assignments,
+  emergencyReassignments,
   followUps,
   inquiries,
   leads,
@@ -34,6 +35,7 @@ import {
 } from '../lib/scoring.ts';
 import {
   getAssignmentEmailDeliveryStatus,
+  planEmergencyReassignments,
   selectEligibleRepresentative,
 } from '../lib/assignment.ts';
 import { matchCatalogProduct } from '../lib/catalogMatch.ts';
@@ -737,13 +739,14 @@ apiRouter.get(
     try {
       const orgId = req.authUser!.organisationId;
       if (!orgId) {
-        res.json({ inquiries: [] });
+        res.json({ inquiries: [], approvedRequests: [] });
         return;
       }
 
       const orgInquiries = await db
         .select({
           id: inquiries.id,
+          leadId: inquiries.leadId,
           referenceCode: inquiries.referenceCode,
           requestedSku: inquiries.requestedSku,
           productCategory: inquiries.productCategory,
@@ -766,7 +769,99 @@ apiRouter.get(
         .where(eq(inquiries.organisationId, orgId))
         .orderBy(desc(inquiries.createdAt));
 
-      res.json({ inquiries: orgInquiries });
+      // Fetch ONLY safe buyer-facing quotation approval fields scoped to this organisation
+      const orgQuotations = await db
+        .select({
+          quotationId: quotations.id,
+          quotationNumber: quotations.quotationNumber,
+          leadId: quotations.leadId,
+          inquiryId: quotations.inquiryId,
+          productSummary: quotations.productSummary,
+          requestedQuantity: quotations.requestedQuantity,
+          matchedUnitPrice: quotations.matchedUnitPrice,
+          estimatedOrderValue: quotations.estimatedOrderValue,
+          proposedTerms: quotations.proposedTerms,
+          status: quotations.status,
+          updatedAt: quotations.updatedAt,
+        })
+        .from(quotations)
+        .innerJoin(leads, eq(quotations.leadId, leads.id))
+        .where(eq(leads.organisationId, orgId))
+        .orderBy(desc(quotations.updatedAt));
+
+      const computeSafeTotal = (q: (typeof orgQuotations)[number]): number | null => {
+        if (typeof q.estimatedOrderValue === 'number' && Number.isFinite(q.estimatedOrderValue)) {
+          return q.estimatedOrderValue;
+        }
+        if (
+          typeof q.matchedUnitPrice === 'number' &&
+          Number.isFinite(q.matchedUnitPrice) &&
+          Number.isFinite(q.requestedQuantity)
+        ) {
+          return q.matchedUnitPrice * q.requestedQuantity;
+        }
+        return null;
+      };
+
+      const inquiryById = new Map(orgInquiries.map((inq) => [inq.id, inq]));
+      const inquiryByLeadId = new Map<number, (typeof orgInquiries)[number]>();
+      for (const inq of orgInquiries) {
+        if (!inquiryByLeadId.has(inq.leadId)) {
+          inquiryByLeadId.set(inq.leadId, inq);
+        }
+      }
+
+      const latestQuoteByInquiryId = new Map<number, (typeof orgQuotations)[number]>();
+      const latestQuoteByLeadId = new Map<number, (typeof orgQuotations)[number]>();
+      for (const q of orgQuotations) {
+        if (q.inquiryId && !latestQuoteByInquiryId.has(q.inquiryId)) {
+          latestQuoteByInquiryId.set(q.inquiryId, q);
+        }
+        if (!latestQuoteByLeadId.has(q.leadId)) {
+          latestQuoteByLeadId.set(q.leadId, q);
+        }
+      }
+
+      const enrichedInquiries = orgInquiries.map(({ leadId, ...inq }) => {
+        const matchedQuote =
+          latestQuoteByInquiryId.get(inq.id) ?? latestQuoteByLeadId.get(leadId) ?? null;
+        return {
+          ...inq,
+          approvalStatus: matchedQuote ? matchedQuote.status : null,
+          approvedQuotationNumber:
+            matchedQuote?.status === 'approved' ? matchedQuote.quotationNumber : null,
+          approvedAt:
+            matchedQuote?.status === 'approved' ? matchedQuote.updatedAt.toISOString() : null,
+          proposedTerms:
+            matchedQuote?.status === 'approved' ? matchedQuote.proposedTerms : null,
+          approvedTotalAmount:
+            matchedQuote?.status === 'approved' ? computeSafeTotal(matchedQuote) : null,
+        };
+      });
+
+      const approvedRequests = orgQuotations
+        .filter((q) => q.status === 'approved')
+        .map((q) => {
+          const linkedInq =
+            (q.inquiryId ? inquiryById.get(q.inquiryId) : undefined) ??
+            inquiryByLeadId.get(q.leadId) ??
+            null;
+          return {
+            quotationId: q.quotationId,
+            quotationNumber: q.quotationNumber,
+            inquiryId: q.inquiryId ?? linkedInq?.id ?? null,
+            inquiryReferenceCode: linkedInq?.referenceCode ?? null,
+            productSummary: q.productSummary,
+            requestedQuantity: q.requestedQuantity,
+            unit: linkedInq?.unit ?? null,
+            territory: linkedInq?.territory ?? null,
+            proposedTerms: q.proposedTerms,
+            approvedTotalAmount: computeSafeTotal(q),
+            approvedAt: q.updatedAt.toISOString(),
+          };
+        });
+
+      res.json({ inquiries: enrichedInquiries, approvedRequests });
     } catch (err) {
       console.error('Lead inquiries error:', err);
       res.status(500).json({ error: 'Failed to fetch organisation inquiries.' });
@@ -2573,11 +2668,14 @@ apiRouter.get(
         (v) => v.verificationStatus === 'pending' || v.verificationStatus === 'clarification_requested'
       ).length;
 
+      const emergencyReassignment = await buildEmergencyReassignmentOverview();
+
       res.json({
         leads: enrichedLeads,
         representatives: enrichedReps,
         products: allProducts,
         stockVerifications,
+        emergencyReassignment,
         quotations: allQuotations,
         approvals: approvalHistory,
         scoringConfig: SCORING_CONFIG,
@@ -2588,6 +2686,8 @@ apiRouter.get(
           duplicateAlerts: enrichedLeads.filter((l) => l.duplicateFlag).length,
           pendingQuotations: allQuotations.filter((q) => q.status === 'pending_approval').length,
           pendingStockVerifications,
+          onLeaveRepsCount: emergencyReassignment.summary.onLeaveRepCount,
+          emergencyAffectedLeadsCount: emergencyReassignment.summary.awaitingReassignmentCount,
           stageCounts,
           scoreCategoryCounts,
         },
@@ -2615,13 +2715,38 @@ apiRouter.post(
       }
 
       const repRows = await db
-        .select({ id: representatives.id, userId: representatives.userId, fullName: users.fullName })
+        .select({
+          id: representatives.id,
+          userId: representatives.userId,
+          fullName: users.fullName,
+          isActive: users.isActive,
+          availabilityStatus: representatives.availabilityStatus,
+          maxCapacity: representatives.maxCapacity,
+        })
         .from(representatives)
         .innerJoin(users, eq(representatives.userId, users.id))
         .where(eq(representatives.id, representativeId));
       const rep = repRows[0];
       if (!rep) {
         res.status(404).json({ error: 'Sales representative not found.' });
+        return;
+      }
+      if (!rep.isActive || rep.availabilityStatus !== 'available') {
+        res.status(409).json({
+          error: `${rep.fullName} is currently marked "${rep.availabilityStatus.replace(/_/g, ' ')}" and cannot receive new lead assignments.`,
+        });
+        return;
+      }
+
+      const repCurrentActive = await db
+        .select({ id: assignments.id, leadId: assignments.leadId })
+        .from(assignments)
+        .where(and(eq(assignments.representativeId, representativeId), eq(assignments.status, 'active')));
+      const alreadyAssignedToSameRep = repCurrentActive.some((a) => a.leadId === leadId);
+      if (!alreadyAssignedToSameRep && repCurrentActive.length >= rep.maxCapacity) {
+        res.status(409).json({
+          error: `${rep.fullName} is at maximum capacity (${repCurrentActive.length}/${rep.maxCapacity}) and cannot accept another lead.`,
+        });
         return;
       }
 
@@ -3152,10 +3277,16 @@ apiRouter.post(
           quotationNumber: quotations.quotationNumber,
           leadId: quotations.leadId,
           inquiryId: quotations.inquiryId,
+          productSummary: quotations.productSummary,
+          requestedQuantity: quotations.requestedQuantity,
+          matchedUnitPrice: quotations.matchedUnitPrice,
+          estimatedOrderValue: quotations.estimatedOrderValue,
           repUserId: representatives.userId,
+          organisationId: leads.organisationId,
         })
         .from(quotations)
         .innerJoin(representatives, eq(quotations.representativeId, representatives.id))
+        .innerJoin(leads, eq(quotations.leadId, leads.id))
         .where(eq(quotations.id, quotationId));
 
       const existing = existingRows[0];
@@ -3181,6 +3312,15 @@ apiRouter.post(
         comments,
       });
 
+      let inquiryRef: string | null = null;
+      if (existing.inquiryId) {
+        const inqRows = await db
+          .select({ referenceCode: inquiries.referenceCode })
+          .from(inquiries)
+          .where(eq(inquiries.id, existing.inquiryId));
+        inquiryRef = inqRows[0]?.referenceCode ?? null;
+      }
+
       if (decision === 'approved') {
         await db
           .update(leads)
@@ -3191,6 +3331,42 @@ apiRouter.post(
             .update(inquiries)
             .set({ status: 'quoted' })
             .where(eq(inquiries.id, existing.inquiryId));
+        }
+
+        const totalAmount =
+          typeof existing.estimatedOrderValue === 'number' &&
+          Number.isFinite(existing.estimatedOrderValue)
+            ? existing.estimatedOrderValue
+            : typeof existing.matchedUnitPrice === 'number' &&
+                Number.isFinite(existing.matchedUnitPrice)
+              ? existing.matchedUnitPrice * existing.requestedQuantity
+              : null;
+
+        const formattedRupees =
+          totalAmount !== null
+            ? new Intl.NumberFormat('en-IN', {
+                style: 'currency',
+                currency: 'INR',
+                maximumFractionDigits: 2,
+              }).format(totalAmount)
+            : null;
+
+        // Notify the lead account(s) for this organisation with safe buyer-facing confirmation
+        const leadUsers = await db
+          .select({ id: users.id })
+          .from(users)
+          .innerJoin(roles, eq(users.roleId, roles.id))
+          .where(and(eq(users.organisationId, existing.organisationId), eq(roles.code, 'lead')));
+
+        for (const leadUser of leadUsers) {
+          await db.insert(notifications).values({
+            userId: leadUser.id,
+            title: `Request Approved: ${existing.quotationNumber}`,
+            message: `Your request${inquiryRef ? ` (${inquiryRef})` : ''} for ${existing.productSummary} (${existing.requestedQuantity.toLocaleString()} units)${formattedRupees ? ` · Total Amount: ${formattedRupees}` : ''} has been approved by our Commercial Manager. Our sales representative will contact you shortly with next steps.`,
+            category: 'approval',
+            relatedEntityType: 'quotation',
+            relatedEntityId: quotationId,
+          });
         }
       }
 
@@ -3341,3 +3517,688 @@ apiRouter.post(
     }
   }
 );
+
+// ==================== EMERGENCY LEAD REASSIGNMENT ====================
+
+const ALLOWED_AVAILABILITY_STATUSES = new Set(['available', 'on_leave', 'unavailable']);
+
+async function buildEmergencyReassignmentOverview() {
+  const repRows = await db
+    .select({
+      id: representatives.id,
+      userId: representatives.userId,
+      fullName: users.fullName,
+      email: users.email,
+      isActive: users.isActive,
+      territory: representatives.territory,
+      therapeuticExpertise: representatives.therapeuticExpertise,
+      maxCapacity: representatives.maxCapacity,
+      availabilityStatus: representatives.availabilityStatus,
+    })
+    .from(representatives)
+    .innerJoin(users, eq(representatives.userId, users.id))
+    .orderBy(asc(representatives.id));
+
+  const allAssignmentsRows = await db
+    .select({
+      id: assignments.id,
+      leadId: assignments.leadId,
+      representativeId: assignments.representativeId,
+      status: assignments.status,
+      organisationId: leads.organisationId,
+    })
+    .from(assignments)
+    .innerJoin(leads, eq(assignments.leadId, leads.id));
+
+  const activeCountByRep = new Map<number, number>();
+  const orgHistoryRepIdsByOrg = new Map<number, Set<number>>();
+  const activeAssignmentByLead = new Map<
+    number,
+    { id: number; leadId: number; representativeId: number }
+  >();
+
+  for (const a of allAssignmentsRows) {
+    const orgSet = orgHistoryRepIdsByOrg.get(a.organisationId) ?? new Set<number>();
+    orgSet.add(a.representativeId);
+    orgHistoryRepIdsByOrg.set(a.organisationId, orgSet);
+
+    if (a.status === 'active') {
+      activeCountByRep.set(a.representativeId, (activeCountByRep.get(a.representativeId) ?? 0) + 1);
+      activeAssignmentByLead.set(a.leadId, {
+        id: a.id,
+        leadId: a.leadId,
+        representativeId: a.representativeId,
+      });
+    }
+  }
+
+  const repById = new Map(repRows.map((r) => [r.id, r]));
+  const onLeaveRepIds = new Set(
+    repRows.filter((r) => r.availabilityStatus === 'on_leave').map((r) => r.id)
+  );
+
+  const onLeaveReps = repRows
+    .filter((r) => r.availabilityStatus === 'on_leave')
+    .map((r) => ({
+      id: r.id,
+      userId: r.userId,
+      fullName: r.fullName,
+      email: r.email,
+      territory: r.territory,
+      therapeuticExpertise: r.therapeuticExpertise,
+      maxCapacity: r.maxCapacity,
+      availabilityStatus: r.availabilityStatus,
+      activeLeadCount: activeCountByRep.get(r.id) ?? 0,
+    }));
+
+  const affectedLeadIds: number[] = [];
+  for (const [leadId, activeAssign] of activeAssignmentByLead.entries()) {
+    if (onLeaveRepIds.has(activeAssign.representativeId)) {
+      affectedLeadIds.push(leadId);
+    }
+  }
+
+  const affectedLeadInputs = [];
+  if (affectedLeadIds.length > 0) {
+    const leadDetails = await db
+      .select({
+        id: leads.id,
+        organisationId: leads.organisationId,
+        territory: leads.territory,
+        therapeuticArea: leads.therapeuticArea,
+        qualificationScore: leads.qualificationScore,
+        scoreCategory: leads.scoreCategory,
+        opportunityStage: leads.opportunityStage,
+        orgName: organisations.name,
+        leadName: users.fullName,
+      })
+      .from(leads)
+      .innerJoin(organisations, eq(leads.organisationId, organisations.id))
+      .innerJoin(users, eq(leads.primaryContactUserId, users.id))
+      .where(inArray(leads.id, affectedLeadIds));
+
+    const leadInquiries = await db
+      .select()
+      .from(inquiries)
+      .where(inArray(inquiries.leadId, affectedLeadIds))
+      .orderBy(desc(inquiries.createdAt), desc(inquiries.id));
+
+    const primaryInquiryByLead = new Map<number, typeof leadInquiries[number]>();
+    for (const inq of leadInquiries) {
+      if (!primaryInquiryByLead.has(inq.leadId)) {
+        primaryInquiryByLead.set(inq.leadId, inq);
+      }
+    }
+
+    for (const l of leadDetails) {
+      const activeAssign = activeAssignmentByLead.get(l.id);
+      if (!activeAssign) continue;
+      const prevRep = repById.get(activeAssign.representativeId);
+      if (!prevRep) continue;
+      const primaryInq = primaryInquiryByLead.get(l.id) ?? null;
+
+      affectedLeadInputs.push({
+        leadId: l.id,
+        assignmentId: activeAssign.id,
+        leadName: l.leadName,
+        orgId: l.organisationId,
+        orgName: l.orgName,
+        inquiryId: primaryInq?.id ?? null,
+        referenceCode: primaryInq?.referenceCode ?? null,
+        territory: l.territory,
+        therapeuticArea: l.therapeuticArea,
+        productCategory: primaryInq?.productCategory ?? l.therapeuticArea,
+        productInterest: primaryInq?.productInterest ?? null,
+        qualificationScore: l.qualificationScore,
+        scoreCategory: l.scoreCategory,
+        opportunityStage: l.opportunityStage,
+        previousRepId: prevRep.id,
+        previousRepName: prevRep.fullName,
+        previousRepTerritory: prevRep.territory,
+      });
+    }
+  }
+
+  const candidates = repRows.map((r) => ({
+    id: r.id,
+    userId: r.userId,
+    fullName: r.fullName,
+    isActive: r.isActive,
+    territory: r.territory,
+    therapeuticExpertise: r.therapeuticExpertise,
+    maxCapacity: r.maxCapacity,
+    availabilityStatus: r.availabilityStatus,
+    activeLeadCount: activeCountByRep.get(r.id) ?? 0,
+  }));
+
+  const { plannedLeads, priorityCounts, projectedWorkloads } = planEmergencyReassignments({
+    affectedLeads: affectedLeadInputs,
+    candidates,
+    orgHistoryRepIdsByOrg,
+  });
+
+  const enrichedProjectedWorkloads = projectedWorkloads.map((w) => ({
+    ...w,
+    email: repById.get(w.id)?.email ?? '',
+  }));
+
+  // Load Emergency Reassignment audit history from PostgreSQL
+  const rawAudit = await db
+    .select({
+      id: emergencyReassignments.id,
+      leadId: emergencyReassignments.leadId,
+      inquiryId: emergencyReassignments.inquiryId,
+      previousRepresentativeId: emergencyReassignments.previousRepresentativeId,
+      newRepresentativeId: emergencyReassignments.newRepresentativeId,
+      recommendedRepresentativeId: emergencyReassignments.recommendedRepresentativeId,
+      leadScore: emergencyReassignments.leadScore,
+      leadPriority: emergencyReassignments.leadPriority,
+      decision: emergencyReassignments.decision,
+      reason: emergencyReassignments.reason,
+      managerNotes: emergencyReassignments.managerNotes,
+      decidedByUserId: emergencyReassignments.decidedByUserId,
+      isDemoScenario: emergencyReassignments.isDemoScenario,
+      reassignedAt: emergencyReassignments.reassignedAt,
+      orgName: organisations.name,
+      leadName: users.fullName,
+      territory: leads.territory,
+      therapeuticArea: leads.therapeuticArea,
+    })
+    .from(emergencyReassignments)
+    .innerJoin(leads, eq(emergencyReassignments.leadId, leads.id))
+    .innerJoin(organisations, eq(leads.organisationId, organisations.id))
+    .innerJoin(users, eq(leads.primaryContactUserId, users.id))
+    .orderBy(desc(emergencyReassignments.reassignedAt), desc(emergencyReassignments.id));
+
+  const auditInquiryIds = Array.from(
+    new Set(
+      rawAudit
+        .map((a) => a.inquiryId)
+        .filter((id): id is number => typeof id === 'number' && id > 0)
+    )
+  );
+  const auditInquiries =
+    auditInquiryIds.length > 0
+      ? await db
+          .select({ id: inquiries.id, referenceCode: inquiries.referenceCode })
+          .from(inquiries)
+          .where(inArray(inquiries.id, auditInquiryIds))
+      : [];
+  const auditInqRefById = new Map(auditInquiries.map((i) => [i.id, i.referenceCode]));
+
+  const deciderUserIds = Array.from(new Set(rawAudit.map((a) => a.decidedByUserId)));
+  const deciderUsers =
+    deciderUserIds.length > 0
+      ? await db
+          .select({ id: users.id, fullName: users.fullName })
+          .from(users)
+          .where(inArray(users.id, deciderUserIds))
+      : [];
+  const deciderNameById = new Map(deciderUsers.map((u) => [u.id, u.fullName]));
+
+  const auditHistory = rawAudit.map((row) => ({
+    id: row.id,
+    leadId: row.leadId,
+    inquiryId: row.inquiryId,
+    referenceCode: row.inquiryId ? auditInqRefById.get(row.inquiryId) ?? null : null,
+    leadName: row.leadName,
+    orgName: row.orgName,
+    territory: row.territory,
+    therapeuticArea: row.therapeuticArea,
+    previousRepresentativeId: row.previousRepresentativeId,
+    previousRepName: repById.get(row.previousRepresentativeId)?.fullName ?? `Rep #${row.previousRepresentativeId}`,
+    newRepresentativeId: row.newRepresentativeId,
+    newRepName: row.newRepresentativeId
+      ? repById.get(row.newRepresentativeId)?.fullName ?? `Rep #${row.newRepresentativeId}`
+      : null,
+    recommendedRepresentativeId: row.recommendedRepresentativeId,
+    recommendedRepName: row.recommendedRepresentativeId
+      ? repById.get(row.recommendedRepresentativeId)?.fullName ??
+        `Rep #${row.recommendedRepresentativeId}`
+      : null,
+    leadScore: row.leadScore,
+    leadPriority: row.leadPriority,
+    decision: row.decision,
+    reason: row.reason,
+    managerNotes: row.managerNotes,
+    decidedByName: deciderNameById.get(row.decidedByUserId) ?? 'Commercial Manager',
+    isDemoScenario: row.isDemoScenario,
+    reassignedAt: row.reassignedAt,
+  }));
+
+  const successfullyReassignedCount = auditHistory.filter(
+    (a) => a.decision === 'approved_recommendation' || a.decision === 'manual_override'
+  ).length;
+  const movedToUnassignedCount = auditHistory.filter(
+    (a) => a.decision === 'moved_to_unassigned'
+  ).length;
+
+  return {
+    onLeaveReps,
+    affectedLeads: plannedLeads,
+    priorityCounts,
+    summary: {
+      onLeaveRepCount: onLeaveReps.length,
+      affectedLeadsCount: plannedLeads.length,
+      awaitingReassignmentCount: plannedLeads.length,
+      successfullyReassignedCount,
+      movedToUnassignedCount,
+    },
+    projectedWorkloads: enrichedProjectedWorkloads,
+    auditHistory,
+  };
+}
+
+// Update sales representative availability status (Manager only)
+apiRouter.patch(
+  '/manager/representatives/:id/availability',
+  requireAuth,
+  requireRole('manager'),
+  async (req: AuthRequest, res) => {
+    try {
+      const repId = Number(req.params.id);
+      const availabilityStatus = cleanText(req.body?.availabilityStatus, 30).toLowerCase();
+
+      if (
+        !Number.isInteger(repId) ||
+        repId <= 0 ||
+        !ALLOWED_AVAILABILITY_STATUSES.has(availabilityStatus)
+      ) {
+        res.status(400).json({
+          error:
+            'Valid representative ID and availability status (available, on_leave, or unavailable) are required.',
+        });
+        return;
+      }
+
+      const existingRows = await db
+        .select({
+          id: representatives.id,
+          userId: representatives.userId,
+          fullName: users.fullName,
+          territory: representatives.territory,
+          availabilityStatus: representatives.availabilityStatus,
+        })
+        .from(representatives)
+        .innerJoin(users, eq(representatives.userId, users.id))
+        .where(eq(representatives.id, repId));
+
+      const existing = existingRows[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Sales representative not found.' });
+        return;
+      }
+
+      const updated = await db
+        .update(representatives)
+        .set({ availabilityStatus })
+        .where(eq(representatives.id, repId))
+        .returning();
+
+      const activeLeads = await db
+        .select({ id: assignments.id })
+        .from(assignments)
+        .where(and(eq(assignments.representativeId, repId), eq(assignments.status, 'active')));
+
+      res.json({
+        representative: {
+          ...updated[0],
+          fullName: existing.fullName,
+        },
+        affectedActiveLeadCount: activeLeads.length,
+      });
+    } catch (err) {
+      console.error('Update representative availability error:', err);
+      res.status(500).json({ error: 'Failed to update representative availability status.' });
+    }
+  }
+);
+
+// Inspect Emergency Reassignment plan & audit history (Manager only)
+apiRouter.get(
+  '/manager/emergency-reassignment',
+  requireAuth,
+  requireRole('manager'),
+  async (_req, res) => {
+    try {
+      const overview = await buildEmergencyReassignmentOverview();
+      res.json(overview);
+    } catch (err) {
+      console.error('Emergency reassignment overview error:', err);
+      res.status(500).json({ error: 'Failed to load emergency reassignment overview.' });
+    }
+  }
+);
+
+// Manager-approved execution of Emergency Lead Reassignment (single or batch, never silent)
+apiRouter.post(
+  '/manager/emergency-reassignment/execute',
+  requireAuth,
+  requireRole('manager'),
+  async (req: AuthRequest, res) => {
+    try {
+      const rawDecisions = Array.isArray(req.body?.decisions)
+        ? req.body.decisions
+        : req.body?.leadId
+        ? [req.body]
+        : [];
+
+      if (rawDecisions.length === 0) {
+        res.status(400).json({ error: 'At least one reassignment decision is required.' });
+        return;
+      }
+
+      const allowedActions = new Set(['approve_recommended', 'manual_select', 'move_to_unassigned']);
+      for (const d of rawDecisions) {
+        const lid = Number(d?.leadId);
+        const action = cleanText(d?.action, 40);
+        if (!Number.isInteger(lid) || lid <= 0 || !allowedActions.has(action)) {
+          res.status(400).json({
+            error:
+              'Each decision must include a valid leadId and action (approve_recommended, manual_select, or move_to_unassigned).',
+          });
+          return;
+        }
+      }
+
+      const currentPlan = await buildEmergencyReassignmentOverview();
+      const plannedByLeadId = new Map(currentPlan.affectedLeads.map((p) => [p.leadId, p]));
+
+      // Process in Hot -> Warm -> Cold priority order
+      const priorityRankMap: Record<string, number> = { Hot: 0, Warm: 1, Cold: 2, Unscored: 3 };
+      const sortedDecisions = [...rawDecisions].sort((a, b) => {
+        const planA = plannedByLeadId.get(Number(a.leadId));
+        const planB = plannedByLeadId.get(Number(b.leadId));
+        const rankA = priorityRankMap[planA?.priority ?? 'Unscored'] ?? 3;
+        const rankB = priorityRankMap[planB?.priority ?? 'Unscored'] ?? 3;
+        if (rankA !== rankB) return rankA - rankB;
+        const scoreA = planA?.qualificationScore ?? -1;
+        const scoreB = planB?.qualificationScore ?? -1;
+        if (scoreB !== scoreA) return scoreB - scoreA;
+        return Number(a.leadId) - Number(b.leadId);
+      });
+
+      const emailStatus = getAssignmentEmailDeliveryStatus();
+      const emailLabel =
+        emailStatus === 'email_not_configured' ? 'Email not configured' : 'Pending';
+
+      const executedResults: Array<{
+        leadId: number;
+        orgName: string;
+        priority: string;
+        leadScore: number | null;
+        action: string;
+        previousRepName: string;
+        newRepName: string | null;
+        status: 'reassigned' | 'moved_to_unassigned' | 'error';
+        message: string;
+      }> = [];
+
+      for (const item of sortedDecisions) {
+        const leadId = Number(item.leadId);
+        const action = cleanText(item.action, 40);
+        const managerNotes = cleanText(item.managerNotes, 500) || null;
+        const isDemoScenario = Boolean(item.isDemoScenario ?? req.body?.isDemoScenario);
+        const planned = plannedByLeadId.get(leadId);
+
+        if (!planned) {
+          executedResults.push({
+            leadId,
+            orgName: `Lead #${leadId}`,
+            priority: 'Unscored',
+            leadScore: null,
+            action,
+            previousRepName: 'Unknown',
+            newRepName: null,
+            status: 'error',
+            message: 'Lead is not currently assigned to a representative on leave.',
+          });
+          continue;
+        }
+
+        if (action === 'move_to_unassigned') {
+          const reason =
+            cleanText(item.reason, 400) ||
+            planned.recommendationReason ||
+            `Placed in Unassigned Queue by ${req.authUser!.fullName} because no suitable available representative could assume ${planned.orgName} while ${planned.previousRepName} is on leave.`;
+
+          await db.transaction(async (tx) => {
+            const activeRows = await tx
+              .select({ id: assignments.id, representativeId: assignments.representativeId })
+              .from(assignments)
+              .where(and(eq(assignments.leadId, leadId), eq(assignments.status, 'active')));
+
+            if (!activeRows[0] || activeRows[0].representativeId !== planned.previousRepId) {
+              throw new Error('Lead assignment already changed before this action could execute.');
+            }
+
+            await tx
+              .update(assignments)
+              .set({ status: 'reassigned' })
+              .where(and(eq(assignments.leadId, leadId), eq(assignments.status, 'active')));
+
+            await tx
+              .update(leads)
+              .set({
+                assignmentReason: `Unassigned Queue (Emergency Leave Handover from ${planned.previousRepName}): ${reason}`,
+                updatedAt: new Date(),
+              })
+              .where(eq(leads.id, leadId));
+
+            await tx.insert(emergencyReassignments).values({
+              leadId,
+              inquiryId: planned.inquiryId,
+              previousRepresentativeId: planned.previousRepId,
+              newRepresentativeId: null,
+              recommendedRepresentativeId: planned.recommendedRepId,
+              leadScore: planned.qualificationScore,
+              leadPriority: planned.priority,
+              decision: 'moved_to_unassigned',
+              reason,
+              managerNotes,
+              decidedByUserId: req.authUser!.id,
+              assignmentId: null,
+              isDemoScenario,
+            });
+          });
+
+          executedResults.push({
+            leadId,
+            orgName: planned.orgName,
+            priority: planned.priority,
+            leadScore: planned.qualificationScore,
+            action,
+            previousRepName: planned.previousRepName,
+            newRepName: null,
+            status: 'moved_to_unassigned',
+            message: `${planned.orgName} moved to Unassigned Queue: ${reason}`,
+          });
+          continue;
+        }
+
+        const requestedTargetRepId =
+          action === 'approve_recommended'
+            ? planned.recommendedRepId ?? parseOptionalPositiveInt(item.targetRepresentativeId)
+            : parseOptionalPositiveInt(item.targetRepresentativeId);
+
+        if (!requestedTargetRepId) {
+          executedResults.push({
+            leadId,
+            orgName: planned.orgName,
+            priority: planned.priority,
+            leadScore: planned.qualificationScore,
+            action,
+            previousRepName: planned.previousRepName,
+            newRepName: null,
+            status: 'error',
+            message:
+              'No eligible recommended representative was found for this lead. Select a manual representative or move it to the Unassigned Queue.',
+          });
+          continue;
+        }
+
+        try {
+          const outcome = await db.transaction(async (tx) => {
+            const activeRows = await tx
+              .select({ id: assignments.id, representativeId: assignments.representativeId })
+              .from(assignments)
+              .where(and(eq(assignments.leadId, leadId), eq(assignments.status, 'active')));
+
+            if (!activeRows[0] || activeRows[0].representativeId !== planned.previousRepId) {
+              throw new Error('Lead assignment has already been updated.');
+            }
+
+            const targetRows = await tx
+              .select({
+                id: representatives.id,
+                userId: representatives.userId,
+                fullName: users.fullName,
+                isActive: users.isActive,
+                territory: representatives.territory,
+                availabilityStatus: representatives.availabilityStatus,
+                maxCapacity: representatives.maxCapacity,
+              })
+              .from(representatives)
+              .innerJoin(users, eq(representatives.userId, users.id))
+              .where(eq(representatives.id, requestedTargetRepId));
+
+            const targetRep = targetRows[0];
+            if (!targetRep) {
+              throw new Error('Selected target representative was not found.');
+            }
+            if (targetRep.id === planned.previousRepId) {
+              throw new Error('Cannot reassign a lead back to the same representative on leave.');
+            }
+            if (!targetRep.isActive || targetRep.availabilityStatus !== 'available') {
+              throw new Error(
+                `${targetRep.fullName} is currently marked "${targetRep.availabilityStatus.replace(/_/g, ' ')}" and cannot receive leads.`
+              );
+            }
+
+            const liveActive = await tx
+              .select({ id: assignments.id })
+              .from(assignments)
+              .where(
+                and(
+                  eq(assignments.representativeId, targetRep.id),
+                  eq(assignments.status, 'active')
+                )
+              );
+
+            if (liveActive.length >= targetRep.maxCapacity) {
+              throw new Error(
+                `${targetRep.fullName} is at maximum capacity (${liveActive.length}/${targetRep.maxCapacity}).`
+              );
+            }
+
+            // Preserve history: mark outgoing rep's assignment as reassigned (never delete)
+            await tx
+              .update(assignments)
+              .set({ status: 'reassigned' })
+              .where(and(eq(assignments.leadId, leadId), eq(assignments.status, 'active')));
+
+            const decisionType =
+              action === 'approve_recommended' ? 'approved_recommendation' : 'manual_override';
+            const reason =
+              action === 'approve_recommended'
+                ? planned.recommendationReason
+                : `Manager manual emergency reassignment from ${planned.previousRepName} (On Leave) to ${targetRep.fullName} (${targetRep.territory}).${managerNotes ? ` Note: ${managerNotes}` : ''}`;
+
+            const assignmentNote = `Emergency reassignment approved by ${req.authUser!.fullName} (${planned.priority} priority${planned.qualificationScore !== null ? `, score ${planned.qualificationScore}/100` : ''}): ${planned.previousRepName} (On Leave) → ${targetRep.fullName}. ${reason}${managerNotes ? ` Manager note: ${managerNotes}` : ''}`;
+
+            const insertedAssignment = await tx
+              .insert(assignments)
+              .values({
+                leadId,
+                representativeId: targetRep.id,
+                assignedByUserId: req.authUser!.id,
+                assignmentMethod:
+                  decisionType === 'approved_recommendation'
+                    ? 'emergency_recommended'
+                    : 'emergency_manual',
+                status: 'active',
+                emailDeliveryStatus: emailStatus,
+                notes: assignmentNote,
+              })
+              .returning();
+
+            const newAssignment = insertedAssignment[0];
+
+            await tx
+              .update(leads)
+              .set({
+                assignmentReason: assignmentNote,
+                updatedAt: new Date(),
+              })
+              .where(eq(leads.id, leadId));
+
+            await tx.insert(emergencyReassignments).values({
+              leadId,
+              inquiryId: planned.inquiryId,
+              previousRepresentativeId: planned.previousRepId,
+              newRepresentativeId: targetRep.id,
+              recommendedRepresentativeId: planned.recommendedRepId,
+              leadScore: planned.qualificationScore,
+              leadPriority: planned.priority,
+              decision: decisionType,
+              reason,
+              managerNotes,
+              decidedByUserId: req.authUser!.id,
+              assignmentId: newAssignment.id,
+              isDemoScenario,
+            });
+
+            await tx.insert(notifications).values({
+              userId: targetRep.userId,
+              title: `Emergency Lead Reassignment (${planned.priority}): ${planned.orgName}`,
+              message: `${req.authUser!.fullName} reassigned ${planned.orgName} (${planned.therapeuticArea}${planned.qualificationScore !== null ? `, score ${planned.qualificationScore}/100` : ''}) from ${planned.previousRepName} (On Leave) to you. ${reason} Notification channel: ${emailLabel}.`,
+              category: 'assignment',
+              relatedEntityType: 'lead',
+              relatedEntityId: leadId,
+            });
+
+            return { targetRepName: targetRep.fullName };
+          });
+
+          executedResults.push({
+            leadId,
+            orgName: planned.orgName,
+            priority: planned.priority,
+            leadScore: planned.qualificationScore,
+            action,
+            previousRepName: planned.previousRepName,
+            newRepName: outcome.targetRepName,
+            status: 'reassigned',
+            message: `${planned.orgName} reassigned from ${planned.previousRepName} to ${outcome.targetRepName}.`,
+          });
+        } catch (txErr) {
+          executedResults.push({
+            leadId,
+            orgName: planned.orgName,
+            priority: planned.priority,
+            leadScore: planned.qualificationScore,
+            action,
+            previousRepName: planned.previousRepName,
+            newRepName: null,
+            status: 'error',
+            message: txErr instanceof Error ? txErr.message : 'Failed to reassign lead.',
+          });
+        }
+      }
+
+      const anySuccess = executedResults.some(
+        (r) => r.status === 'reassigned' || r.status === 'moved_to_unassigned'
+      );
+      const updatedOverview = await buildEmergencyReassignmentOverview();
+
+      res.status(anySuccess ? 200 : 409).json({
+        results: executedResults,
+        emergencyReassignment: updatedOverview,
+      });
+    } catch (err) {
+      console.error('Execute emergency reassignment error:', err);
+      res.status(500).json({ error: 'Failed to execute emergency lead reassignment.' });
+    }
+  }
+);
+

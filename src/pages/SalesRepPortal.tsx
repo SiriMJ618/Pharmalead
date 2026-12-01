@@ -793,10 +793,10 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
                       </p>
                       {selectedLead.scoreBreakdown.businessPotential.estimatedOrderValue !== null && (
                         <p className="text-[11px] text-slate-700 font-mono-tabular">
-                          Est. Order Value: $
-                          {selectedLead.scoreBreakdown.businessPotential.estimatedOrderValue.toLocaleString()}
+                          Est. Order Value: ₹
+                          {selectedLead.scoreBreakdown.businessPotential.estimatedOrderValue.toLocaleString('en-IN')}
                           {selectedLead.scoreBreakdown.businessPotential.estimatedGrossProfit !== null
-                            ? ` · Est. Gross Profit: $${selectedLead.scoreBreakdown.businessPotential.estimatedGrossProfit.toLocaleString()}`
+                            ? ` · Est. Gross Profit: ₹${selectedLead.scoreBreakdown.businessPotential.estimatedGrossProfit.toLocaleString('en-IN')}`
                             : ' (unit cost unavailable — order value proxy)'}
                         </p>
                       )}
@@ -1380,7 +1380,7 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
                                   {match.pricingStatus === 'demo_available' &&
                                   matchedProd.verifiedSellingPrice !== null &&
                                   matchedProd.verifiedSellingPrice !== undefined
-                                    ? `$${matchedProd.verifiedSellingPrice.toLocaleString()}`
+                                    ? `₹${matchedProd.verifiedSellingPrice.toLocaleString('en-IN')}`
                                     : 'Pending Verification'}
                                 </p>
                                 <p className="text-[11px] text-slate-500 mt-0.5">
@@ -1392,7 +1392,7 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
                                 <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5 text-sm">
                                   {match.estimatedOrderValue !== null &&
                                   match.estimatedOrderValue !== undefined
-                                    ? `$${match.estimatedOrderValue.toLocaleString()}`
+                                    ? `₹${match.estimatedOrderValue.toLocaleString('en-IN')}`
                                     : 'Pending Verification'}
                                 </p>
                                 <p className="text-[11px] text-slate-500 mt-0.5">
@@ -1640,13 +1640,13 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
                         Demo Unit Price:{' '}
                         <span className="font-mono-tabular font-semibold">
                           {quoteForm.matchedUnitPrice !== null
-                            ? `$${quoteForm.matchedUnitPrice.toLocaleString()}`
+                            ? `₹${quoteForm.matchedUnitPrice.toLocaleString('en-IN')}`
                             : 'Pending Verification'}
                         </span>{' '}
                         · Est. Order Value:{' '}
                         <span className="font-mono-tabular font-semibold">
                           {quoteForm.matchedUnitPrice !== null
-                            ? `$${(quoteForm.matchedUnitPrice * Math.max(1, Number(quoteForm.requestedQuantity) || 0)).toLocaleString()}`
+                            ? `₹${(quoteForm.matchedUnitPrice * Math.max(1, Number(quoteForm.requestedQuantity) || 0)).toLocaleString('en-IN')}`
                             : 'Pending Verification'}
                         </span>
                       </p>
@@ -1829,7 +1829,7 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
                         <>
                           {' '}
                           · Demo Unit Price{' '}
-                          <span className="font-mono-tabular">${q.matchedUnitPrice.toLocaleString()}</span>
+                          <span className="font-mono-tabular">₹{q.matchedUnitPrice.toLocaleString('en-IN')}</span>
                         </>
                       )}
                       {q.estimatedOrderValue !== null && q.estimatedOrderValue !== undefined && (
@@ -1837,7 +1837,7 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
                           {' '}
                           · Est. Value{' '}
                           <span className="font-mono-tabular font-medium">
-                            ${q.estimatedOrderValue.toLocaleString()}
+                            ₹{q.estimatedOrderValue.toLocaleString('en-IN')}
                           </span>
                         </>
                       )}{' '}
