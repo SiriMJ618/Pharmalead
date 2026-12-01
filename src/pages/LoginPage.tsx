@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Building2, Info, KeyRound, Mail, ShieldCheck, UserCheck } from 'lucide-react';
+import { ArrowLeft, Building2, KeyRound, Mail, ShieldCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { useAuth } from '../context/AuthContext';
 import {
@@ -32,53 +32,8 @@ type IdentifyState =
       demoPreviewCode: string | null;
     };
 
-const DEMO_ACCOUNTS = [
-  {
-    label: 'Commercial Manager (Demo)',
-    email: 'manager@pharmalead.demo',
-    role: 'Manager',
-    detail: 'Dr. Priya Nair · All leads, workload, duplicates & approvals',
-  },
-  {
-    label: 'Sales Rep — Oncology (Demo)',
-    email: 'elena.vance@pharmalead.demo',
-    role: 'Sales Representative',
-    detail: 'Elena Vance · Shimoga, India assigned leads & quotes',
-  },
-  {
-    label: 'Sales Rep — Diagnostics (Demo)',
-    email: 'marcus.chen@pharmalead.demo',
-    role: 'Sales Representative',
-    detail: 'Marcus Chen · Bangalore, India assigned leads',
-  },
-  {
-    label: 'Sales Rep — Mumbai (Demo)',
-    email: 'aarav.mehta@pharmalead.demo',
-    role: 'Sales Representative',
-    detail: 'Aarav Mehta · Mumbai, India assigned leads',
-  },
-  {
-    label: 'Sales Rep — Shimoga (Demo)',
-    email: 'vani@pharmalead.demo',
-    role: 'Sales Representative',
-    detail: 'Vani · Shimoga, India assigned leads',
-  },
-  {
-    label: 'Sales Rep — Bangalore (Demo)',
-    email: 'rohan.kulkarni@pharmalead.demo',
-    role: 'Sales Representative',
-    detail: 'Rohan Kulkarni · Bangalore, India assigned leads',
-  },
-  {
-    label: 'Lead Organisation (Demo)',
-    email: 'procurement@meridianhospital.demo',
-    role: 'Lead (Hospital)',
-    detail: 'Meridian General Hospital · Buyer chatbot & inquiries',
-  },
-];
-
 export function LoginPage({ onBackHome, onAuthenticated }: LoginPageProps) {
-  const { setSession, signInWithGoogle } = useAuth();
+  const { setSession } = useAuth();
   const [flow, setFlow] = useState<IdentifyState>({ step: 'email' });
   const [emailInput, setEmailInput] = useState('');
   const [password, setPassword] = useState('');
@@ -233,39 +188,6 @@ export function LoginPage({ onBackHome, onAuthenticated }: LoginPageProps) {
     }
   };
 
-  const handleDemoSandbox = async (demoEmail: string) => {
-    setError(null);
-    setLoading(true);
-    try {
-      const res = await fetch('/api/auth/demo-session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: demoEmail }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Demo sign-in unavailable.');
-      setSession(data.token, data.user);
-      onAuthenticated(data.user);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Demo sign-in failed.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    setLoading(true);
-    try {
-      const { user } = await signInWithGoogle();
-      onAuthenticated(user);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in cancelled or failed.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Header */}
@@ -290,10 +212,8 @@ export function LoginPage({ onBackHome, onAuthenticated }: LoginPageProps) {
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-14">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          {/* Left: Common Login Card */}
-          <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 sm:p-8">
+      <main className="flex-1 max-w-xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-16">
+        <section className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 shadow-sm">
             <div className="pb-6 border-b border-slate-200">
               <p className="text-xs font-medium text-blue-700">Unified Access Portal</p>
               <h1 className="mt-1 font-display font-bold text-2xl text-slate-900">
@@ -351,21 +271,6 @@ export function LoginPage({ onBackHome, onAuthenticated }: LoginPageProps) {
                 >
                   {loading ? 'Checking account...' : 'Continue'}
                 </button>
-
-                <div className="pt-4 border-t border-slate-200">
-                  <button
-                    type="button"
-                    onClick={handleGoogleSignIn}
-                    disabled={loading}
-                    className="w-full py-2.5 px-4 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
-                  >
-                    Sign in with Google Workspace
-                  </button>
-                  <p className="mt-2 text-xs text-slate-500 text-center">
-                    New Google sign-ins are provisioned strictly as external buyer organisation
-                    accounts.
-                  </p>
-                </div>
               </form>
             )}
 
@@ -656,59 +561,6 @@ export function LoginPage({ onBackHome, onAuthenticated }: LoginPageProps) {
               </div>
             )}
           </section>
-
-          {/* Right: Clearly Labelled Demo Accounts */}
-          <aside className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
-            <div className="flex items-start gap-2.5 pb-4 border-b border-slate-200">
-              <Info className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
-              <div>
-                <h2 className="font-display font-semibold text-base text-slate-900">
-                  Demo Preview Accounts
-                </h2>
-                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Fictional sample accounts backed by Cloud SQL PostgreSQL for testing role-based
-                  dashboards. You can test the full email-first login flow or launch a labelled
-                  demo session directly.
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-4 divide-y divide-slate-200">
-              {DEMO_ACCOUNTS.map((acct) => (
-                <div key={acct.email} className="py-3.5 first:pt-1 last:pb-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="text-sm font-semibold text-slate-900">{acct.label}</p>
-                    <span className="text-xs text-slate-500">{acct.role}</span>
-                  </div>
-                  <p className="font-mono-tabular text-xs text-blue-700 mt-0.5">{acct.email}</p>
-                  <p className="text-xs text-slate-600 mt-1">{acct.detail}</p>
-                  <div className="mt-2.5 flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFlow({ step: 'email' });
-                        setEmailInput(acct.email);
-                        setError(null);
-                      }}
-                      className="px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors"
-                    >
-                      Prefill Email
-                    </button>
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => handleDemoSandbox(acct.email)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-md transition-colors"
-                    >
-                      <UserCheck className="w-3.5 h-3.5" />
-                      <span>Demo Sandbox Login</span>
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </aside>
-        </div>
       </main>
     </div>
   );
