@@ -199,19 +199,75 @@ export interface FollowUpItem {
   createdAt: string;
 }
 
+export type StockVerificationStatus =
+  | 'pending'
+  | 'verified'
+  | 'rejected'
+  | 'clarification_requested';
+
 export interface StockEnquiryItem {
   id: number;
   leadId: number;
+  inquiryId: number | null;
+  referenceCode?: string | null;
+  orgName?: string | null;
   representativeId: number;
   productId: number | null;
+  sku?: string | null;
   productName: string;
   requestedQuantity: number;
   deliveryTerritory: string;
   urgency: string;
   notes: string | null;
   erpStatus: string;
+  verificationStatus: StockVerificationStatus;
   responseNotes: string | null;
+  reviewedByUserId?: number | null;
+  reviewedByName?: string | null;
+  reviewedAt: string | null;
+  demoStockAvailable?: number | null;
+  demoUnitSellingPrice?: number | null;
+  unitOfMeasure?: string | null;
   createdAt: string;
+}
+
+export interface ManagerStockVerificationItem extends StockEnquiryItem {
+  orgName: string;
+  repName: string;
+  sku: string | null;
+  formulation: string | null;
+  unitOfMeasure: string | null;
+  demoStockAvailable: number | null;
+  demoUnitSellingPrice: number | null;
+  estimatedOrderValue: number | null;
+}
+
+export interface RepInquiryStockPricingDetail {
+  inquiry: {
+    id: number;
+    referenceCode: string;
+    leadId: number;
+    orgId: number;
+    orgName: string;
+    productId: number | null;
+    requestedSku: string | null;
+    productName: string;
+    inquiryProductInterest: string;
+    formulation: string | null;
+    productCategory: string;
+    therapeuticArea: string;
+    requestedQuantity: number;
+    unitOfMeasure: string;
+    deliveryTerritory: string;
+    urgency: 'standard' | 'priority' | 'urgent';
+    purchaseIntent: string;
+    expectedTimeline: string;
+    businessRequirements: string;
+    status: string;
+  };
+  catalogMatch: CatalogMatchResult;
+  latestVerification: StockEnquiryItem | null;
+  canProceedToQuotation: boolean;
 }
 
 export interface QuotationItem {

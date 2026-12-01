@@ -190,6 +190,7 @@ export const stockEnquiries = pgTable('stock_enquiries', {
   leadId: integer('lead_id')
     .references(() => leads.id)
     .notNull(),
+  inquiryId: integer('inquiry_id').references(() => inquiries.id),
   representativeId: integer('representative_id')
     .references(() => representatives.id)
     .notNull(),
@@ -200,7 +201,10 @@ export const stockEnquiries = pgTable('stock_enquiries', {
   urgency: text('urgency').notNull().default('standard'),
   notes: text('notes'),
   erpStatus: text('erp_status').notNull().default('pending_erp_integration'),
+  verificationStatus: text('verification_status').notNull().default('pending'), // 'pending' | 'verified' | 'rejected' | 'clarification_requested'
   responseNotes: text('response_notes'),
+  reviewedByUserId: integer('reviewed_by_user_id').references(() => users.id),
+  reviewedAt: timestamp('reviewed_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 

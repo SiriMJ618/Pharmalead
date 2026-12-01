@@ -29,7 +29,8 @@ function normalizeLocality(raw: string): string {
     .toLowerCase()
     .replace(/\bshivamogga\b/g, 'shimoga')
     .replace(/\bbengaluru\b/g, 'bangalore')
-    .replace(/\bbanagalore\b/g, 'bangalore');
+    .replace(/\bbanagalore\b/g, 'bangalore')
+    .replace(/\bbombay\b/g, 'mumbai');
 }
 
 function territoryMatches(repTerritoryRaw: string, inquiryTerritoryRaw: string): boolean {

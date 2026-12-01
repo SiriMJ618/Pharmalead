@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  ClipboardCheck,
   FileCheck2,
   Package,
   Pencil,
@@ -15,11 +16,13 @@ import type {
   ApprovalRecord,
   ManagerLeadItem,
   ManagerRepSummary,
+  ManagerStockVerificationItem,
   NotificationItem,
   ProductItem,
   QuotationItem,
   ScoringConfigSummary,
   SessionUser,
+  StockVerificationStatus,
 } from '../types';
 
 interface ManagerDashboardProps {
@@ -32,6 +35,7 @@ interface ManagerAnalytics {
   unassignedLeads: number;
   duplicateAlerts: number;
   pendingQuotations: number;
+  pendingStockVerifications?: number;
   stageCounts: Record<string, number>;
   scoreCategoryCounts?: {
     Hot: number;
@@ -50,15 +54,41 @@ const STAGE_ORDER = [
   { key: 'closed_lost', label: 'Closed Lost' },
 ];
 
+function getVerificationStatusBadge(status: StockVerificationStatus | string) {
+  switch (status) {
+    case 'verified':
+      return {
+        label: 'Verified',
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+    case 'rejected':
+      return {
+        label: 'Rejected',
+        className: 'bg-red-50 text-red-800 border-red-200',
+      };
+    case 'clarification_requested':
+      return {
+        label: 'Clarification Requested',
+        className: 'bg-amber-50 text-amber-800 border-amber-300',
+      };
+    default:
+      return {
+        label: 'Pending Verification',
+        className: 'bg-blue-50 text-blue-800 border-blue-200',
+      };
+  }
+}
+
 export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
   const { apiFetch } = useAuth();
   const [activeTab, setActiveTab] = useState<
-    'leads' | 'catalog' | 'reps' | 'duplicates' | 'quotations' | 'analytics'
+    'leads' | 'catalog' | 'verifications' | 'reps' | 'duplicates' | 'quotations' | 'analytics'
   >('leads');
 
   const [leads, setLeads] = useState<ManagerLeadItem[]>([]);
   const [reps, setReps] = useState<ManagerRepSummary[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
+  const [stockVerifications, setStockVerifications] = useState<ManagerStockVerificationItem[]>([]);
   const [scoringConfig, setScoringConfig] = useState<ScoringConfigSummary | null>(null);
   const [emailServiceConfigured, setEmailServiceConfigured] = useState(false);
   const [quotations, setQuotations] = useState<QuotationItem[]>([]);
@@ -68,6 +98,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
     unassignedLeads: 0,
     duplicateAlerts: 0,
     pendingQuotations: 0,
+    pendingStockVerifications: 0,
     stageCounts: {},
   });
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -84,8 +115,9 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
     Record<number, { price: string; cost: string }>
   >({});
 
-  // Quotation decision state
+  // Quotation & Stock Verification decision state
   const [decisionComments, setDecisionComments] = useState<Record<number, string>>({});
+  const [verificationComments, setVerificationComments] = useState<Record<number, string>>({});
 
   // Lead filters
   const [stageFilter, setStageFilter] = useState<string>('all');
@@ -127,6 +159,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
           leads: ManagerLeadItem[];
           representatives: ManagerRepSummary[];
           products: ProductItem[];
+          stockVerifications: ManagerStockVerificationItem[];
           scoringConfig?: ScoringConfigSummary;
           emailServiceConfigured: boolean;
           quotations: QuotationItem[];
@@ -138,14 +171,27 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
       const nextLeads = Array.isArray(mgrRes?.leads) ? mgrRes.leads : [];
       const nextReps = Array.isArray(mgrRes?.representatives) ? mgrRes.representatives : [];
       const nextProducts = Array.isArray(mgrRes?.products) ? mgrRes.products : [];
+      const nextStockVerifications = Array.isArray(mgrRes?.stockVerifications)
+        ? mgrRes.stockVerifications
+        : [];
       setLeads(nextLeads);
       setReps(nextReps);
       setProducts(nextProducts);
+      setStockVerifications(nextStockVerifications);
       setScoringConfig(mgrRes?.scoringConfig ?? null);
       setEmailServiceConfigured(Boolean(mgrRes?.emailServiceConfigured));
       setQuotations(Array.isArray(mgrRes?.quotations) ? mgrRes.quotations : []);
       setApprovals(Array.isArray(mgrRes?.approvals) ? mgrRes.approvals : []);
-      setAnalytics(mgrRes?.analytics ?? null);
+      setAnalytics(
+        mgrRes?.analytics ?? {
+          totalLeads: 0,
+          unassignedLeads: 0,
+          duplicateAlerts: 0,
+          pendingQuotations: 0,
+          pendingStockVerifications: 0,
+          stageCounts: {},
+        }
+      );
       setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
       const nextDrafts: Record<number, { price: string; cost: string }> = {};
       for (const p of nextProducts) {
@@ -271,6 +317,40 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
       await loadOverview();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to record decision.');
+    }
+  };
+
+  const handleStockVerificationDecision = async (
+    verificationId: number,
+    decision: 'verified' | 'rejected' | 'clarification_requested'
+  ) => {
+    setError(null);
+    setFeedback(null);
+    const comments = (verificationComments[verificationId] || '').trim();
+    if ((decision === 'rejected' || decision === 'clarification_requested') && !comments) {
+      setError(
+        decision === 'rejected'
+          ? 'Please enter a rejection reason before rejecting this verification request.'
+          : 'Please enter the additional information needed before requesting clarification.'
+      );
+      return;
+    }
+    try {
+      await apiFetch(`/api/manager/stock-verifications/${verificationId}/decision`, {
+        method: 'POST',
+        body: JSON.stringify({ decision, comments }),
+      });
+      setVerificationComments((prev) => ({ ...prev, [verificationId]: '' }));
+      setFeedback(
+        decision === 'verified'
+          ? `Stock & pricing verification #${verificationId} marked Verified (demo data only — live ERP integration pending) and sales representative notified.`
+          : decision === 'rejected'
+          ? `Stock & pricing verification #${verificationId} rejected and comments sent to the sales representative.`
+          : `Clarification requested for stock & pricing verification #${verificationId} and sales representative notified.`
+      );
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to record verification decision.');
     }
   };
 
@@ -410,6 +490,12 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
       label: 'Product Catalog',
       icon: <Package className="w-4 h-4" />,
       badgeCount: products.length,
+    },
+    {
+      id: 'verifications',
+      label: 'Stock & Pricing Verification Requests',
+      icon: <ClipboardCheck className="w-4 h-4" />,
+      badgeCount: analytics.pendingStockVerifications ?? 0,
     },
     {
       id: 'reps',
@@ -891,12 +977,13 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                   Add Demo Product to Catalog
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  All records below are <span className="font-semibold">Demo Data</span> stored in
-                  PostgreSQL. Live ERP inventory and pricing integration remains pending.
+                  All records below are demo catalog data stored in PostgreSQL and available across
+                  catalog matching, verification requests, quotations, and lead scoring. Live ERP
+                  inventory integration is pending.
                 </p>
               </div>
               <span className="px-2.5 py-1 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
-                Demo Data · Live ERP Sync Pending
+                Demo Data · Live ERP Integration Pending
               </span>
             </div>
 
@@ -1179,8 +1266,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
                   Demo Stock &amp; Pricing Catalog ({products.length})
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Staff-only internal unit costs are restricted from lead accounts. Demo values do
-                  not represent live ERP inventory or real-world verified prices.
+                  Staff-only internal unit costs are restricted from lead accounts.
                 </p>
               </div>
             </div>
@@ -1266,6 +1352,215 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
             </div>
           </section>
         </div>
+      ) : activeTab === 'verifications' ? (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="font-display font-semibold text-base text-slate-900">
+                Stock &amp; Pricing Verification Requests
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Review demo stock and unit selling prices submitted by sales representatives.
+                Salespeople may proceed to quotation requests only after a request is marked
+                Verified.
+              </p>
+            </div>
+            <span className="px-2.5 py-1 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
+              Demo Data · Live ERP Integration Pending
+            </span>
+          </div>
+
+          <div className="px-6 py-3 bg-amber-50/60 border-b border-amber-200 text-xs text-amber-900">
+            <strong>Demo Data Notice:</strong> Displayed stock quantities and unit selling prices
+            are demo catalog records stored in PostgreSQL, not live ERP inventory or verified
+            company stock. Live ERP integration remains pending.
+          </div>
+
+          {stockVerifications.length === 0 ? (
+            <div className="p-8 text-sm text-slate-500">
+              No stock and pricing verification requests have been submitted yet.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-200">
+              {stockVerifications.map((reqItem) => {
+                const badge = getVerificationStatusBadge(reqItem.verificationStatus);
+                return (
+                  <div key={reqItem.id} className="p-6 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono-tabular text-xs font-semibold text-blue-700">
+                            Inquiry #{reqItem.inquiryId ?? 'N/A'}
+                            {reqItem.referenceCode ? ` · ${reqItem.referenceCode}` : ''}
+                          </span>
+                          <span className="text-sm font-semibold text-slate-900">
+                            {reqItem.orgName}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
+                            DEMO DATA · ERP PENDING
+                          </span>
+                        </div>
+                        <h3 className="text-base font-semibold text-slate-900 mt-1">
+                          {reqItem.productName}
+                          {reqItem.sku && (
+                            <span className="ml-2 font-mono-tabular text-xs font-semibold text-blue-700">
+                              SKU: {reqItem.sku}
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-1">
+                          Submitted by <span className="font-medium">{reqItem.repName}</span> ·
+                          Submitted{' '}
+                          <span className="font-mono-tabular">
+                            {new Date(reqItem.createdAt).toLocaleString()}
+                          </span>{' '}
+                          · Urgency: <span className="capitalize">{reqItem.urgency}</span>
+                        </p>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 text-xs font-semibold rounded border whitespace-nowrap ${badge.className}`}
+                      >
+                        {badge.label}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg p-4">
+                      <div>
+                        <p className="text-slate-500">Inquiry ID</p>
+                        <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
+                          #{reqItem.inquiryId ?? '—'}
+                          {reqItem.referenceCode ? ` (${reqItem.referenceCode})` : ''}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-slate-500">Requested Quantity</p>
+                        <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
+                          {reqItem.requestedQuantity.toLocaleString()}{' '}
+                          {reqItem.unitOfMeasure || 'units'}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-slate-500">Delivery Territory</p>
+                        <p className="font-semibold text-slate-900 mt-0.5">
+                          {reqItem.deliveryTerritory}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-slate-500">Demo Stock Available</p>
+                        <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
+                          {reqItem.demoStockAvailable !== null &&
+                          reqItem.demoStockAvailable !== undefined
+                            ? `${reqItem.demoStockAvailable.toLocaleString()} ${reqItem.unitOfMeasure || ''}`
+                            : 'Pending Verification'}
+                        </p>
+                        <p className="text-[10px] text-amber-700 mt-0.5">Demo data · ERP pending</p>
+                      </div>
+                      <div>
+                        <p className="text-slate-500">Demo Unit Selling Price</p>
+                        <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
+                          {reqItem.demoUnitSellingPrice !== null &&
+                          reqItem.demoUnitSellingPrice !== undefined
+                            ? `$${reqItem.demoUnitSellingPrice.toLocaleString()}`
+                            : 'Pending Verification'}
+                        </p>
+                        {reqItem.estimatedOrderValue !== null &&
+                          reqItem.estimatedOrderValue !== undefined && (
+                            <p className="text-[10px] text-slate-500 font-mono-tabular mt-0.5">
+                              Est. Total: ${reqItem.estimatedOrderValue.toLocaleString()}
+                            </p>
+                          )}
+                      </div>
+                    </div>
+
+                    {reqItem.notes && (
+                      <div className="text-xs text-slate-700 bg-white border border-slate-200 rounded-lg px-3.5 py-2.5">
+                        <span className="font-semibold text-slate-800">Salesperson Note: </span>
+                        {reqItem.notes}
+                      </div>
+                    )}
+
+                    {reqItem.responseNotes && (
+                      <div
+                        className={`text-xs rounded-lg px-3.5 py-2.5 border ${
+                          reqItem.verificationStatus === 'verified'
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                            : reqItem.verificationStatus === 'rejected'
+                            ? 'bg-red-50/70 border-red-200 text-red-900'
+                            : 'bg-amber-50/70 border-amber-200 text-amber-900'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold">
+                            Manager Decision ({badge.label})
+                            {reqItem.reviewedByName ? ` — ${reqItem.reviewedByName}` : ''}
+                          </span>
+                          {reqItem.reviewedAt && (
+                            <span className="font-mono-tabular text-[11px]">
+                              {new Date(reqItem.reviewedAt).toLocaleString()}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-1">{reqItem.responseNotes}</p>
+                      </div>
+                    )}
+
+                    <div className="pt-2 space-y-3">
+                      <label
+                        htmlFor={`ver-comment-${reqItem.id}`}
+                        className="block text-xs font-medium text-slate-700"
+                      >
+                        Manager Review Comments (optional for Verify; required for Reject or Request
+                        Clarification)
+                      </label>
+                      <input
+                        id={`ver-comment-${reqItem.id}`}
+                        type="text"
+                        value={verificationComments[reqItem.id] || ''}
+                        onChange={(e) =>
+                          setVerificationComments((prev) => ({
+                            ...prev,
+                            [reqItem.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Enter verification note, rejection reason, or clarification question for the salesperson..."
+                        className="w-full px-3.5 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleStockVerificationDecision(reqItem.id, 'verified')
+                          }
+                          className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                        >
+                          Verify
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleStockVerificationDecision(reqItem.id, 'clarification_requested')
+                          }
+                          className="px-4 py-2 text-xs font-medium text-slate-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg"
+                        >
+                          Request Clarification
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleStockVerificationDecision(reqItem.id, 'rejected')
+                          }
+                          className="px-4 py-2 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg"
+                        >
+                          Reject
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       ) : activeTab === 'reps' ? (
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200">
@@ -1369,8 +1664,7 @@ export function ManagerDashboard({ user, onLogout }: ManagerDashboardProps) {
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 Review quotation requests submitted by sales representatives. Approval authorizes
-                commercial quotation terms only and is not a confirmed order (live ERP order &amp;
-                email dispatch remain pending).
+                commercial quotation terms only and is not a confirmed order.
               </p>
             </div>
             <div className="divide-y divide-slate-200">

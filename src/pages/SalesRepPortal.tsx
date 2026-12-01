@@ -14,8 +14,10 @@ import type {
   ProductItem,
   QuotationItem,
   RepAssignedLead,
+  RepInquiryStockPricingDetail,
   SessionUser,
   StockEnquiryItem,
+  StockVerificationStatus,
 } from '../types';
 
 interface SalesRepPortalProps {
@@ -47,6 +49,36 @@ const OPPORTUNITY_STAGES = [
   { value: 'closed_lost', label: 'Closed Lost' },
 ];
 
+function getVerificationBadge(status: StockVerificationStatus | string | null | undefined) {
+  switch (status) {
+    case 'verified':
+      return {
+        label: 'Verified',
+        className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+      };
+    case 'rejected':
+      return {
+        label: 'Rejected',
+        className: 'bg-red-50 text-red-800 border-red-200',
+      };
+    case 'clarification_requested':
+      return {
+        label: 'Clarification Requested',
+        className: 'bg-amber-50 text-amber-800 border-amber-300',
+      };
+    case 'pending':
+      return {
+        label: 'Pending Manager Review',
+        className: 'bg-blue-50 text-blue-800 border-blue-200',
+      };
+    default:
+      return {
+        label: 'Not Submitted',
+        className: 'bg-slate-100 text-slate-700 border-slate-200',
+      };
+  }
+}
+
 export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
   const { apiFetch } = useAuth();
   const [activeTab, setActiveTab] = useState<'leads' | 'followups' | 'stock' | 'quotations'>('leads');
@@ -71,33 +103,90 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
     notes: '',
   });
 
-  // Stock & pricing enquiry form
-  const [stockForm, setStockForm] = useState({
-    leadId: '',
-    productId: '',
-    productName: '',
-    requestedQuantity: '100',
-    deliveryTerritory: user.representative?.territory || '',
-    urgency: 'standard',
-    notes: '',
-  });
+  // Stock & pricing verification state (hydrated from saved PostgreSQL inquiry by inquiry ID)
+  const [stockLeadId, setStockLeadId] = useState('');
+  const [stockInquiryId, setStockInquiryId] = useState('');
+  const [stockInquiryDetail, setStockInquiryDetail] =
+    useState<RepInquiryStockPricingDetail | null>(null);
+  const [stockDetailLoading, setStockDetailLoading] = useState(false);
+  const [stockVerificationNote, setStockVerificationNote] = useState('');
 
-  // Quotation request form
+  // Quotation request form (pre-populated from original inquiry ID & matched catalog product)
   const [quoteForm, setQuoteForm] = useState({
     leadId: '',
     inquiryId: '',
+    inquiryReferenceCode: '',
     productId: '',
+    matchedSku: '',
     catalogMatchType: 'manual',
     matchedUnitPrice: null as number | null,
     estimatedOrderValue: null as number | null,
     productSummary: '',
-    requestedQuantity: '100',
+    requestedQuantity: '',
     proposedTerms: '',
     justification: '',
   });
 
   // Manual catalog confirmation selection per inquiry
   const [confirmMatchDraft, setConfirmMatchDraft] = useState<Record<number, string>>({});
+
+  const fetchInquiryStockPricing = useCallback(
+    async (inquiryId: number): Promise<RepInquiryStockPricingDetail | null> => {
+      if (!Number.isInteger(inquiryId) || inquiryId <= 0) return null;
+      setStockDetailLoading(true);
+      try {
+        const detail = await apiFetch<RepInquiryStockPricingDetail>(
+          `/api/rep/inquiries/${inquiryId}/stock-pricing`
+        );
+        setStockInquiryDetail(detail);
+        return detail;
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to load saved inquiry stock & pricing details.'
+        );
+        setStockInquiryDetail(null);
+        return null;
+      } finally {
+        setStockDetailLoading(false);
+      }
+    },
+    [apiFetch]
+  );
+
+  const applyInquiryDetailToQuotation = useCallback((detail: RepInquiryStockPricingDetail) => {
+    const { inquiry, catalogMatch } = detail;
+    const matchedProd = catalogMatch.product;
+    const isConfirmedMatch = Boolean(matchedProd && !catalogMatch.requiresConfirmation);
+    setQuoteForm((s) => ({
+      ...s,
+      leadId: String(inquiry.leadId),
+      inquiryId: String(inquiry.id),
+      inquiryReferenceCode: inquiry.referenceCode,
+      productId: isConfirmedMatch && matchedProd ? String(matchedProd.id) : '',
+      matchedSku: isConfirmedMatch && matchedProd ? matchedProd.sku : inquiry.requestedSku || '',
+      catalogMatchType:
+        isConfirmedMatch && catalogMatch.status === 'sku_matched'
+          ? 'sku_match'
+          : isConfirmedMatch
+          ? 'confirmed_suggestion'
+          : 'manual',
+      matchedUnitPrice:
+        isConfirmedMatch &&
+        catalogMatch.pricingStatus === 'demo_available' &&
+        matchedProd?.verifiedSellingPrice !== null &&
+        matchedProd?.verifiedSellingPrice !== undefined
+          ? matchedProd.verifiedSellingPrice
+          : null,
+      estimatedOrderValue: isConfirmedMatch ? catalogMatch.estimatedOrderValue ?? null : null,
+      productSummary:
+        isConfirmedMatch && matchedProd
+          ? `${matchedProd.sku} — ${matchedProd.name} (${matchedProd.formulation})`
+          : inquiry.productName,
+      requestedQuantity: String(inquiry.requestedQuantity),
+    }));
+  }, []);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -116,8 +205,9 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
       ]);
 
       const nextAssignedLeads = Array.isArray(dashRes?.assignedLeads) ? dashRes.assignedLeads : [];
+      const nextInquiries = Array.isArray(dashRes?.inquiries) ? dashRes.inquiries : [];
       setAssignedLeads(nextAssignedLeads);
-      setInquiries(Array.isArray(dashRes?.inquiries) ? dashRes.inquiries : []);
+      setInquiries(nextInquiries);
       setFollowUps(Array.isArray(dashRes?.followUps) ? dashRes.followUps : []);
       setStockEnquiries(Array.isArray(dashRes?.stockEnquiries) ? dashRes.stockEnquiries : []);
       setQuotations(Array.isArray(dashRes?.quotations) ? dashRes.quotations : []);
@@ -125,11 +215,18 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
       setNotifications(Array.isArray(notifRes?.notifications) ? notifRes.notifications : []);
 
       if (nextAssignedLeads[0]) {
-        const firstId = nextAssignedLeads[0].leadId;
-        setSelectedLeadId((prev) => prev ?? firstId);
-        setTaskForm((s) => ({ ...s, leadId: s.leadId || String(firstId) }));
-        setStockForm((s) => ({ ...s, leadId: s.leadId || String(firstId) }));
-        setQuoteForm((s) => ({ ...s, leadId: s.leadId || String(firstId) }));
+        const firstLead = nextAssignedLeads[0];
+        const firstLeadId = firstLead.leadId;
+        const firstInqId =
+          firstLead.inquiryId ?? nextInquiries.find((i) => i.leadId === firstLeadId)?.id ?? null;
+
+        setSelectedLeadId((prev) => prev ?? firstLeadId);
+        setTaskForm((s) => ({ ...s, leadId: s.leadId || String(firstLeadId) }));
+        setStockLeadId((prev) => prev || String(firstLeadId));
+        if (firstInqId) {
+          setStockInquiryId((prev) => prev || String(firstInqId));
+        }
+        setQuoteForm((s) => ({ ...s, leadId: s.leadId || String(firstLeadId) }));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load representative portal.');
@@ -141,6 +238,62 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
   useEffect(() => {
     loadDashboard();
   }, [loadDashboard]);
+
+  // Fetch saved inquiry from PostgreSQL whenever the selected inquiry ID changes
+  useEffect(() => {
+    const idNum = Number(stockInquiryId);
+    if (!Number.isInteger(idNum) || idNum <= 0) {
+      setStockInquiryDetail(null);
+      return;
+    }
+    let cancelled = false;
+    fetchInquiryStockPricing(idNum).then((detail) => {
+      if (cancelled || !detail) return;
+      setQuoteForm((prev) => {
+        // Pre-populate quotation form if not yet hydrated for a lead/inquiry
+        if (!prev.inquiryId || prev.inquiryId === String(detail.inquiry.id)) {
+          const matchedProd = detail.catalogMatch.product;
+          const isConfirmedMatch = Boolean(matchedProd && !detail.catalogMatch.requiresConfirmation);
+          return {
+            ...prev,
+            leadId: String(detail.inquiry.leadId),
+            inquiryId: String(detail.inquiry.id),
+            inquiryReferenceCode: detail.inquiry.referenceCode,
+            productId: isConfirmedMatch && matchedProd ? String(matchedProd.id) : '',
+            matchedSku:
+              isConfirmedMatch && matchedProd
+                ? matchedProd.sku
+                : detail.inquiry.requestedSku || '',
+            catalogMatchType:
+              isConfirmedMatch && detail.catalogMatch.status === 'sku_matched'
+                ? 'sku_match'
+                : isConfirmedMatch
+                ? 'confirmed_suggestion'
+                : 'manual',
+            matchedUnitPrice:
+              isConfirmedMatch &&
+              detail.catalogMatch.pricingStatus === 'demo_available' &&
+              matchedProd?.verifiedSellingPrice !== null &&
+              matchedProd?.verifiedSellingPrice !== undefined
+                ? matchedProd.verifiedSellingPrice
+                : null,
+            estimatedOrderValue: isConfirmedMatch
+              ? detail.catalogMatch.estimatedOrderValue ?? null
+              : null,
+            productSummary:
+              isConfirmedMatch && matchedProd
+                ? `${matchedProd.sku} — ${matchedProd.name} (${matchedProd.formulation})`
+                : detail.inquiry.productName,
+            requestedQuantity: String(detail.inquiry.requestedQuantity),
+          };
+        }
+        return prev;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [stockInquiryId, fetchInquiryStockPricing]);
 
   const handleMarkRead = async (id: number) => {
     await apiFetch(`/api/notifications/${id}/read`, { method: 'PATCH' }).catch(() => null);
@@ -226,25 +379,47 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
     }
   };
 
+  const handleSelectStockLead = (nextLeadIdStr: string) => {
+    setStockLeadId(nextLeadIdStr);
+    const leadIdNum = Number(nextLeadIdStr);
+    const lead = assignedLeads.find((l) => l.leadId === leadIdNum);
+    const leadInqId =
+      lead?.inquiryId ?? inquiries.find((i) => i.leadId === leadIdNum)?.id ?? null;
+    setStockInquiryId(leadInqId ? String(leadInqId) : '');
+  };
+
   const handleSubmitStockEnquiry = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!stockInquiryDetail) {
+      setError('Select an assigned lead with a saved inquiry first.');
+      return;
+    }
     setError(null);
     setFeedback(null);
     try {
+      const matchedProd =
+        stockInquiryDetail.catalogMatch.status === 'sku_matched'
+          ? stockInquiryDetail.catalogMatch.product
+          : null;
       await apiFetch('/api/rep/stock-enquiries', {
         method: 'POST',
         body: JSON.stringify({
-          ...stockForm,
-          leadId: Number(stockForm.leadId),
-          productId: stockForm.productId ? Number(stockForm.productId) : null,
-          requestedQuantity: Number(stockForm.requestedQuantity),
+          inquiryId: stockInquiryDetail.inquiry.id,
+          leadId: stockInquiryDetail.inquiry.leadId,
+          productId: matchedProd?.id ?? stockInquiryDetail.inquiry.productId ?? null,
+          productName: matchedProd?.name ?? stockInquiryDetail.inquiry.productName,
+          requestedQuantity: stockInquiryDetail.inquiry.requestedQuantity,
+          deliveryTerritory: stockInquiryDetail.inquiry.deliveryTerritory,
+          urgency: stockInquiryDetail.inquiry.urgency,
+          notes: stockVerificationNote.trim() || stockInquiryDetail.inquiry.businessRequirements,
         }),
       });
-      setStockForm((s) => ({ ...s, notes: '' }));
+      setStockVerificationNote('');
       setFeedback(
-        'Stock & pricing enquiry logged (awaiting ERP inventory & pricing integration).'
+        `Stock & pricing verification request submitted to Commercial Manager for ${stockInquiryDetail.inquiry.orgName} (${stockInquiryDetail.inquiry.referenceCode}). Quotation submission unlocks once Verified.`
       );
       await loadDashboard();
+      await fetchInquiryStockPricing(stockInquiryDetail.inquiry.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit stock enquiry.');
     }
@@ -263,27 +438,46 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
       );
       setFeedback(`Catalog match confirmed (${res.matchedSku}) and lead score updated.`);
       await loadDashboard();
+      if (Number(stockInquiryId) === inquiryId) {
+        const refreshed = await fetchInquiryStockPricing(inquiryId);
+        if (refreshed && quoteForm.inquiryId === String(inquiryId)) {
+          applyInquiryDetailToQuotation(refreshed);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to confirm catalog match.');
     }
   };
 
-  const handlePrepareQuotationFromMatch = (lead: RepAssignedLead) => {
-    const match = lead.catalogMatch;
-    if (!match?.product) return;
-    const qty = match.requestedQuantity || lead.quantity || 1;
+  const handleProceedToQuotation = (detail: RepInquiryStockPricingDetail) => {
+    if (!detail.canProceedToQuotation) {
+      setError(
+        'Commercial Manager verification must be marked Verified before proceeding to a quotation request.'
+      );
+      return;
+    }
+    applyInquiryDetailToQuotation(detail);
+    setActiveTab('quotations');
+  };
+
+  const handleSelectQuoteLead = async (nextLeadIdStr: string) => {
+    const leadIdNum = Number(nextLeadIdStr);
+    const lead = assignedLeads.find((l) => l.leadId === leadIdNum);
+    const leadInqId =
+      lead?.inquiryId ?? inquiries.find((i) => i.leadId === leadIdNum)?.id ?? null;
+
     setQuoteForm((s) => ({
       ...s,
-      leadId: String(lead.leadId),
-      inquiryId: lead.inquiryId ? String(lead.inquiryId) : '',
-      productId: String(match.product!.id),
-      catalogMatchType: match.status === 'sku_matched' ? 'sku_match' : 'confirmed_suggestion',
-      matchedUnitPrice: match.product!.verifiedSellingPrice ?? null,
-      estimatedOrderValue: match.estimatedOrderValue ?? null,
-      productSummary: `${match.product!.sku} — ${match.product!.name} (${match.product!.formulation})`,
-      requestedQuantity: String(qty),
+      leadId: nextLeadIdStr,
+      inquiryId: leadInqId ? String(leadInqId) : '',
     }));
-    setActiveTab('quotations');
+
+    if (leadInqId) {
+      const detail = await fetchInquiryStockPricing(leadInqId);
+      if (detail) {
+        applyInquiryDetailToQuotation(detail);
+      }
+    }
   };
 
   const handleSubmitQuotation = async (e: React.FormEvent) => {
@@ -306,16 +500,11 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
       });
       setQuoteForm((s) => ({
         ...s,
-        productId: '',
-        catalogMatchType: 'manual',
-        matchedUnitPrice: null,
-        estimatedOrderValue: null,
-        productSummary: '',
         proposedTerms: '',
         justification: '',
       }));
       setFeedback(
-        'Quotation request sent to Manager Quotation Approvals (approval authorizes commercial terms only, not a confirmed order).'
+        'Quotation request sent to Manager Quotation Approvals (linked to original inquiry and matched catalog product).'
       );
       await loadDashboard();
     } catch (err) {
@@ -361,7 +550,17 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
       portalLabel="Sales Representative Portal"
       navItems={navItems}
       activeTab={activeTab}
-      onSelectTab={(id) => setActiveTab(id as typeof activeTab)}
+      onSelectTab={(id) => {
+        const nextTab = id as typeof activeTab;
+        setActiveTab(nextTab);
+        if (nextTab === 'stock' || nextTab === 'quotations') {
+          loadDashboard();
+          const inqIdNum = Number(nextTab === 'quotations' ? quoteForm.inquiryId || stockInquiryId : stockInquiryId);
+          if (Number.isInteger(inqIdNum) && inqIdNum > 0) {
+            fetchInquiryStockPricing(inqIdNum);
+          }
+        }
+      }}
       notifications={notifications}
       onMarkNotificationRead={handleMarkRead}
       onMarkAllNotificationsRead={handleMarkAllRead}
@@ -828,343 +1027,569 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
         </div>
       ) : activeTab === 'stock' ? (
         <div className="space-y-6">
-          {/* Automatic Catalog Match & Demo Stock/Pricing View */}
+          {/* Inquiry-Backed Stock & Pricing Verification */}
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-display font-semibold text-base text-slate-900">
-                  Assigned Lead Catalog Match &amp; Demo Stock / Pricing
+                  Stock &amp; Pricing Verification
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Automatically matches assigned leads by SKU, or suggests matches by product name
-                  and formulation for confirmation. Live ERP integration remains pending.
+                  Select an assigned lead to load its saved inquiry directly from PostgreSQL,
+                  verify automatic SKU or product catalog matching, submit for Commercial Manager
+                  verification, and proceed to quotation once Verified.
                 </p>
               </div>
               <span className="px-2.5 py-1 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
-                Demo Catalog Data · Live ERP Pending
+                Demo Data · Live ERP Integration Pending
               </span>
             </div>
 
             {assignedLeads.length === 0 ? (
               <div className="p-6 text-sm text-slate-500">
-                No assigned leads available for catalog matching.
+                No assigned leads available for stock and pricing verification.
               </div>
             ) : (
-              <div className="divide-y divide-slate-200">
-                {assignedLeads.map((lead) => {
-                  const match = lead.catalogMatch;
-                  const matchedProd = match?.product;
-                  const selectedManualId =
-                    (lead.inquiryId ? confirmMatchDraft[lead.inquiryId] : '') ||
-                    (matchedProd ? String(matchedProd.id) : products[0] ? String(products[0].id) : '');
+              <div className="p-6 space-y-6">
+                {/* Lead & Saved Inquiry Selector */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label
+                      htmlFor="stock-assigned-lead"
+                      className="block text-xs font-medium text-slate-700 mb-1"
+                    >
+                      Assigned Lead
+                    </label>
+                    <select
+                      id="stock-assigned-lead"
+                      value={stockLeadId}
+                      onChange={(e) => handleSelectStockLead(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      {assignedLeads.map((l) => (
+                        <option key={l.leadId} value={l.leadId}>
+                          {l.orgName} — {l.referenceCode || `Lead #${l.leadId}`} ({l.therapeuticArea})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-                  return (
-                    <div key={lead.leadId} className="p-5 space-y-3">
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            {lead.referenceCode && (
+                  {(() => {
+                    const leadInquiriesForStock = inquiries.filter(
+                      (i) => String(i.leadId) === stockLeadId
+                    );
+                    return (
+                      <div>
+                        <label
+                          htmlFor="stock-saved-inquiry"
+                          className="block text-xs font-medium text-slate-700 mb-1"
+                        >
+                          Saved Inquiry (PostgreSQL)
+                        </label>
+                        <select
+                          id="stock-saved-inquiry"
+                          value={stockInquiryId}
+                          onChange={(e) => setStockInquiryId(e.target.value)}
+                          disabled={leadInquiriesForStock.length === 0}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white disabled:bg-slate-50"
+                        >
+                          {leadInquiriesForStock.length === 0 ? (
+                            <option value="">No saved inquiry found for this lead</option>
+                          ) : (
+                            leadInquiriesForStock.map((inq) => (
+                              <option key={inq.id} value={inq.id}>
+                                {inq.referenceCode} (Inquiry #{inq.id}) — {inq.productInterest} · Qty{' '}
+                                {inq.quantity}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {stockDetailLoading ? (
+                  <div className="p-6 rounded-lg border border-slate-200 bg-slate-50 text-sm text-slate-500">
+                    Loading saved inquiry and catalog match from PostgreSQL...
+                  </div>
+                ) : !stockInquiryDetail ? (
+                  <div className="p-6 rounded-lg border border-slate-200 bg-slate-50 text-sm text-slate-500">
+                    Select an assigned lead with a saved inquiry to inspect stock and pricing.
+                  </div>
+                ) : (
+                  (() => {
+                    const inq = stockInquiryDetail.inquiry;
+                    const match = stockInquiryDetail.catalogMatch;
+                    const matchedProd = match.product;
+                    const latestVer = stockInquiryDetail.latestVerification;
+                    const verBadge = getVerificationBadge(latestVer?.verificationStatus);
+                    const canQuoteNow = Boolean(
+                      stockInquiryDetail.canProceedToQuotation &&
+                        matchedProd &&
+                        !match.requiresConfirmation
+                    );
+                    const selectedManualId =
+                      confirmMatchDraft[inq.id] ||
+                      (matchedProd
+                        ? String(matchedProd.id)
+                        : products[0]
+                        ? String(products[0].id)
+                        : '');
+
+                    return (
+                      <div className="space-y-5">
+                        {/* Match Status Header & Primary Proceed CTA */}
+                        <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-2">
                               <span className="font-mono-tabular text-xs font-semibold text-blue-700">
-                                {lead.referenceCode}
+                                {inq.referenceCode} · Inquiry #{inq.id}
                               </span>
-                            )}
-                            <p className="text-sm font-semibold text-slate-900">{lead.orgName}</p>
-                            {match?.status === 'sku_matched' && (
-                              <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                Matched by SKU
+                              <span className="text-sm font-semibold text-slate-900">
+                                {inq.orgName}
                               </span>
-                            )}
-                            {match?.status === 'suggested_match' && (
-                              <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
-                                Suggested Match — Confirmation Required
+                              {match.status === 'sku_matched' && (
+                                <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  Matched by Exact SKU
+                                </span>
+                              )}
+                              {match.status === 'suggested_match' && (
+                                <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-amber-50 text-amber-800 border border-amber-200">
+                                  Suggested Match — Confirmation Required
+                                </span>
+                              )}
+                              {match.status === 'unmatched' && (
+                                <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                  Catalog Match Required
+                                </span>
+                              )}
+                              <span
+                                className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${verBadge.className}`}
+                              >
+                                Verification: {verBadge.label}
                               </span>
-                            )}
-                            {(!match || match.status === 'unmatched') && (
-                              <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-slate-100 text-slate-700 border border-slate-200">
-                                Catalog match required
+                            </div>
+                            <p className="text-xs text-slate-600 mt-1">{match.matchReason}</p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                loadDashboard();
+                                fetchInquiryStockPricing(inq.id);
+                              }}
+                              className="px-3 py-2 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg whitespace-nowrap"
+                            >
+                              Refresh Status
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canQuoteNow}
+                              onClick={() => handleProceedToQuotation(stockInquiryDetail)}
+                              className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed rounded-lg whitespace-nowrap"
+                            >
+                              {canQuoteNow
+                                ? 'Proceed to Quotation Request'
+                                : 'Quotation Locked (Awaiting Verification)'}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Manager Verification Review Status & Comments */}
+                        <div
+                          className={`p-4 rounded-lg border text-xs space-y-1.5 ${
+                            latestVer?.verificationStatus === 'verified'
+                              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                              : latestVer?.verificationStatus === 'rejected'
+                              ? 'bg-red-50/70 border-red-200 text-red-900'
+                              : latestVer?.verificationStatus === 'clarification_requested'
+                              ? 'bg-amber-50/80 border-amber-300 text-amber-950'
+                              : 'bg-slate-50 border-slate-200 text-slate-800'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="font-semibold">
+                              Commercial Manager Verification Status: {verBadge.label}
+                            </p>
+                            {latestVer && (
+                              <span className="font-mono-tabular text-[11px] opacity-80">
+                                Submitted {new Date(latestVer.createdAt).toLocaleString()}
                               </span>
                             )}
                           </div>
-                          <p className="text-xs text-slate-600 mt-1">
-                            Requested: <span className="font-medium">{lead.productInterest || 'N/A'}</span>
-                            {lead.requestedSku ? ` (SKU: ${lead.requestedSku})` : ''} · Qty{' '}
-                            <span className="font-mono-tabular font-medium">
-                              {lead.quantity?.toLocaleString() ?? 'N/A'}
-                            </span>{' '}
-                            {lead.unit || ''}
-                          </p>
-                          {match && (
-                            <p className="text-[11px] text-slate-500 mt-0.5">{match.matchReason}</p>
+                          {!latestVer ? (
+                            <p>
+                              No verification request has been submitted for this inquiry yet.
+                              Review the saved inquiry and demo catalog values below, then submit a
+                              verification request to the Commercial Manager before quoting.
+                            </p>
+                          ) : latestVer.verificationStatus === 'verified' ? (
+                            <p>
+                              Demo stock and pricing were verified
+                              {latestVer.reviewedByName
+                                ? ` by ${latestVer.reviewedByName}`
+                                : ' by the Commercial Manager'}
+                              {latestVer.reviewedAt
+                                ? ` on ${new Date(latestVer.reviewedAt).toLocaleString()}`
+                                : ''}
+                              . You may now proceed to submit a quotation request. (Demo data only —
+                              live ERP integration remains pending.)
+                            </p>
+                          ) : latestVer.verificationStatus === 'pending' ? (
+                            <p>
+                              Submitted to the Commercial Manager for demo stock and pricing review.
+                              Quotation requests remain locked until the manager clicks Verify.
+                            </p>
+                          ) : (
+                            <p>
+                              {latestVer.verificationStatus === 'rejected'
+                                ? 'This verification request was rejected by the Commercial Manager. Review the reason below and submit an updated verification request before quoting.'
+                                : 'The Commercial Manager requested clarification before verifying. Review the comment below and submit an updated verification request.'}
+                            </p>
+                          )}
+                          {latestVer?.responseNotes && (
+                            <div className="mt-2 pt-2 border-t border-current/15">
+                              <span className="font-semibold">
+                                Manager Comments
+                                {latestVer.reviewedByName ? ` (${latestVer.reviewedByName})` : ''}:{' '}
+                              </span>
+                              <span>{latestVer.responseNotes}</span>
+                            </div>
                           )}
                         </div>
 
-                        {matchedProd && !match?.requiresConfirmation && (
-                          <button
-                            type="button"
-                            onClick={() => handlePrepareQuotationFromMatch(lead)}
-                            className="px-3.5 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded-lg whitespace-nowrap"
-                          >
-                            Use Matched Values for Quotation
-                          </button>
+                        {/* Auto-Retrieved Inquiry Details (No Manual Re-Entry) */}
+                        <div>
+                          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2.5">
+                            Saved Inquiry Details (Retrieved Automatically)
+                          </h3>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Product Name</p>
+                              <p className="font-semibold text-slate-900 mt-0.5">
+                                {inq.productName}
+                              </p>
+                              {inq.inquiryProductInterest !== inq.productName && (
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  Lead requested: {inq.inquiryProductInterest}
+                                </p>
+                              )}
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Formulation</p>
+                              <p className="font-semibold text-slate-900 mt-0.5">
+                                {inq.formulation ||
+                                  (matchedProd && match.status === 'suggested_match'
+                                    ? `${matchedProd.formulation} (Suggested)`
+                                    : 'Pending catalog match')}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">SKU</p>
+                              <p className="font-mono-tabular font-semibold text-blue-700 mt-0.5">
+                                {inq.requestedSku ||
+                                  (matchedProd && match.status === 'suggested_match'
+                                    ? `${matchedProd.sku} (Suggested)`
+                                    : 'No SKU provided')}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Requested Quantity &amp; Unit</p>
+                              <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
+                                {inq.requestedQuantity.toLocaleString()} {inq.unitOfMeasure}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Therapeutic Area</p>
+                              <p className="font-semibold text-slate-900 mt-0.5">
+                                {inq.therapeuticArea}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Delivery Territory</p>
+                              <p className="font-semibold text-slate-900 mt-0.5">
+                                {inq.deliveryTerritory}
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Urgency</p>
+                              <p className="font-semibold text-slate-900 mt-0.5 capitalize">
+                                {inq.urgency}
+                                <span className="font-normal text-slate-500">
+                                  {' '}
+                                  ({inq.expectedTimeline})
+                                </span>
+                              </p>
+                            </div>
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                              <p className="text-slate-500">Buyer Requirements</p>
+                              <p className="text-slate-800 mt-0.5">
+                                {inq.businessRequirements || 'None specified'}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Matched Catalog Stock & Pricing Summary */}
+                        <div>
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                            <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                              Matched Manager Catalog Demo Stock &amp; Pricing
+                            </h3>
+                            <span className="text-[11px] font-medium text-amber-800">
+                              Demo Data Only · Live ERP Integration Pending
+                            </span>
+                          </div>
+                          {matchedProd ? (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-4 rounded-lg bg-blue-50/50 border border-blue-200 text-xs">
+                              <div>
+                                <p className="text-slate-600">Catalog Product</p>
+                                <p className="font-mono-tabular font-semibold text-blue-800 mt-0.5">
+                                  {matchedProd.sku}
+                                </p>
+                                <p className="font-medium text-slate-900">{matchedProd.name}</p>
+                                <p className="text-[11px] text-slate-600">
+                                  {matchedProd.formulation}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-slate-600">Demo Stock Available</p>
+                                <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5 text-sm">
+                                  {match.stockStatus === 'demo_available' &&
+                                  matchedProd.availableStockQuantity !== null &&
+                                  matchedProd.availableStockQuantity !== undefined
+                                    ? `${matchedProd.availableStockQuantity.toLocaleString()} ${matchedProd.unitOfMeasure}`
+                                    : 'Pending Verification'}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  {match.stockStatus === 'demo_available' &&
+                                  matchedProd.availableStockQuantity !== null &&
+                                  matchedProd.availableStockQuantity !== undefined &&
+                                  matchedProd.availableStockQuantity >= inq.requestedQuantity
+                                    ? 'Sufficient for requested quantity'
+                                    : match.stockStatus === 'demo_available'
+                                    ? 'Below requested quantity'
+                                    : 'Awaiting manager stock update'}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-slate-600">Demo Unit Price</p>
+                                <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5 text-sm">
+                                  {match.pricingStatus === 'demo_available' &&
+                                  matchedProd.verifiedSellingPrice !== null &&
+                                  matchedProd.verifiedSellingPrice !== undefined
+                                    ? `$${matchedProd.verifiedSellingPrice.toLocaleString()}`
+                                    : 'Pending Verification'}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  Per {matchedProd.unitOfMeasure}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-slate-600">Estimated Order Value</p>
+                                <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5 text-sm">
+                                  {match.estimatedOrderValue !== null &&
+                                  match.estimatedOrderValue !== undefined
+                                    ? `$${match.estimatedOrderValue.toLocaleString()}`
+                                    : 'Pending Verification'}
+                                </p>
+                                <p className="text-[11px] text-slate-500 mt-0.5">
+                                  {inq.requestedQuantity.toLocaleString()} × unit price
+                                </p>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="p-4 rounded-lg bg-amber-50/70 border border-amber-200 text-xs text-amber-900">
+                              No exact SKU or product name/formulation match was found in the
+                              manager catalog. Select a catalog product below to link and verify
+                              stock &amp; pricing.
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Confirmation Step when SKU was absent (Suggested Match or Unmatched) */}
+                        {(match.requiresConfirmation || match.status === 'unmatched') && (
+                          <div className="p-4 rounded-lg bg-amber-50 border border-amber-200 space-y-3">
+                            <p className="text-xs font-semibold text-amber-900">
+                              {match.status === 'suggested_match'
+                                ? 'No SKU was provided by the lead. Please confirm the suggested product match below before proceeding to quotation:'
+                                : 'Select the matching catalog product for this inquiry:'}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2.5">
+                              <select
+                                aria-label={`Confirm catalog product for ${inq.orgName}`}
+                                value={selectedManualId}
+                                onChange={(e) =>
+                                  setConfirmMatchDraft((prev) => ({
+                                    ...prev,
+                                    [inq.id]: e.target.value,
+                                  }))
+                                }
+                                className="flex-1 min-w-[260px] px-3 py-2 text-xs border border-amber-300 rounded-lg bg-white"
+                              >
+                                {products.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.sku} — {p.name} ({p.formulation})
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                disabled={!selectedManualId}
+                                onClick={() =>
+                                  handleConfirmCatalogMatch(inq.id, Number(selectedManualId))
+                                }
+                                className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg"
+                              >
+                                {match.status === 'suggested_match'
+                                  ? 'Confirm Suggested Match'
+                                  : 'Confirm Catalog Match'}
+                              </button>
+                            </div>
+                          </div>
                         )}
-                      </div>
 
-                      {matchedProd ? (
-                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs">
-                          <div className="col-span-2 sm:col-span-1">
-                            <p className="text-slate-500">Matched Catalog SKU</p>
-                            <p className="font-mono-tabular font-semibold text-blue-700 mt-0.5">
-                              {matchedProd.sku}
-                            </p>
-                            <p className="text-[11px] text-slate-600 truncate" title={matchedProd.formulation}>
-                              {matchedProd.name}
-                            </p>
+                        {/* Submit Stock & Pricing Verification Request to Manager */}
+                        <form
+                          onSubmit={handleSubmitStockEnquiry}
+                          className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row sm:items-end gap-3"
+                        >
+                          <div className="flex-1">
+                            <label
+                              htmlFor="stock-verification-note"
+                              className="block text-xs font-medium text-slate-700 mb-1"
+                            >
+                              Verification Note / Clarification Response for Manager
+                            </label>
+                            <input
+                              id="stock-verification-note"
+                              type="text"
+                              value={stockVerificationNote}
+                              onChange={(e) => setStockVerificationNote(e.target.value)}
+                              placeholder="Optional note or clarification details for Commercial Manager..."
+                              className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                            />
                           </div>
-                          <div>
-                            <p className="text-slate-500">Available Demo Stock</p>
-                            <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
-                              {match?.stockStatus === 'demo_available' &&
-                              matchedProd.availableStockQuantity !== null &&
-                              matchedProd.availableStockQuantity !== undefined
-                                ? `${matchedProd.availableStockQuantity.toLocaleString()} ${matchedProd.unitOfMeasure}`
-                                : 'Pending verification'}
-                            </p>
-                            <p className="text-[10px] text-amber-700">Demo data</p>
-                          </div>
-                          <div>
-                            <p className="text-slate-500">Demo Unit Price</p>
-                            <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
-                              {match?.pricingStatus === 'demo_available' &&
-                              matchedProd.verifiedSellingPrice !== null &&
-                              matchedProd.verifiedSellingPrice !== undefined
-                                ? `$${matchedProd.verifiedSellingPrice.toLocaleString()}`
-                                : 'Pending verification'}
-                            </p>
-                            <p className="text-[10px] text-amber-700">ERP sync pending</p>
-                          </div>
-                          <div>
-                            <p className="text-slate-500">Requested Quantity</p>
-                            <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
-                              {match?.requestedQuantity.toLocaleString() ?? 0} {lead.unit || ''}
-                            </p>
-                          </div>
-                          <div>
-                            <p className="text-slate-500">Estimated Order Value</p>
-                            <p className="font-mono-tabular font-semibold text-slate-900 mt-0.5">
-                              {match?.estimatedOrderValue !== null &&
-                              match?.estimatedOrderValue !== undefined
-                                ? `$${match.estimatedOrderValue.toLocaleString()}`
-                                : 'Pending verification'}
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-700">
-                          Catalog match required — no SKU or product name/formulation match was
-                          found automatically. Select a demo catalog product below to confirm a
-                          match.
-                        </div>
-                      )}
-
-                      {lead.inquiryId && (match?.requiresConfirmation || match?.status === 'unmatched') && (
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <select
-                            aria-label={`Select catalog product for ${lead.orgName}`}
-                            value={selectedManualId}
-                            onChange={(e) =>
-                              setConfirmMatchDraft((prev) => ({
-                                ...prev,
-                                [lead.inquiryId!]: e.target.value,
-                              }))
-                            }
-                            className="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                          <button
+                            type="submit"
+                            className="px-4 py-2 text-xs font-medium text-slate-800 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-lg whitespace-nowrap"
                           >
-                            {products.map((p) => (
-                              <option key={p.id} value={p.id}>
-                                {p.sku} — {p.name} ({p.formulation})
-                              </option>
-                            ))}
-                          </select>
+                            {latestVer?.verificationStatus === 'rejected' ||
+                            latestVer?.verificationStatus === 'clarification_requested'
+                              ? 'Resubmit Verification Request'
+                              : 'Submit Verification Request'}
+                          </button>
                           <button
                             type="button"
-                            disabled={!selectedManualId}
-                            onClick={() =>
-                              handleConfirmCatalogMatch(lead.inquiryId!, Number(selectedManualId))
-                            }
-                            className="px-3.5 py-1.5 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg"
+                            disabled={!canQuoteNow}
+                            onClick={() => handleProceedToQuotation(stockInquiryDetail)}
+                            className="px-4 py-2 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed rounded-lg whitespace-nowrap"
                           >
-                            {match?.status === 'suggested_match'
-                              ? 'Confirm Suggested Match'
-                              : 'Confirm Catalog Match'}
+                            Proceed to Quotation Request
                           </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                        </form>
+                      </div>
+                    );
+                  })()
+                )}
               </div>
             )}
           </section>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6">
-            <h2 className="font-display font-semibold text-base text-slate-900">
-              Stock &amp; Pricing Enquiry Form
-            </h2>
-            <p className="text-xs text-slate-600 mt-1 pb-4 border-b border-slate-200">
-              Live ERP inventory and pricing feeds remain pending integration. Submitted enquiries are
-              logged to PostgreSQL for verification.
-            </p>
-
-            <form onSubmit={handleSubmitStockEnquiry} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Assigned Lead
-                </label>
-                <select
-                  required
-                  value={stockForm.leadId}
-                  onChange={(e) => setStockForm((s) => ({ ...s, leadId: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {assignedLeads.map((l) => (
-                    <option key={l.leadId} value={l.leadId}>
-                      {l.orgName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Catalog Product
-                </label>
-                <select
-                  value={stockForm.productId}
-                  onChange={(e) => {
-                    const p = products.find((item) => String(item.id) === e.target.value);
-                    setStockForm((s) => ({
-                      ...s,
-                      productId: e.target.value,
-                      productName: p ? p.name : s.productName,
-                    }));
-                  }}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  <option value="">Select catalog product...</option>
-                  {products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.sku} — {p.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Product Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={stockForm.productName}
-                  onChange={(e) => setStockForm((s) => ({ ...s, productName: e.target.value }))}
-                  placeholder="Enter product name"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Requested Quantity
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    required
-                    value={stockForm.requestedQuantity}
-                    onChange={(e) =>
-                      setStockForm((s) => ({ ...s, requestedQuantity: e.target.value }))
-                    }
-                    className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Urgency</label>
-                  <select
-                    value={stockForm.urgency}
-                    onChange={(e) => setStockForm((s) => ({ ...s, urgency: e.target.value }))}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                  >
-                    <option value="standard">Standard</option>
-                    <option value="priority">Priority</option>
-                    <option value="urgent">Urgent</option>
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Delivery Territory
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={stockForm.deliveryTerritory}
-                  onChange={(e) =>
-                    setStockForm((s) => ({ ...s, deliveryTerritory: e.target.value }))
-                  }
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Notes</label>
-                <textarea
-                  rows={2}
-                  value={stockForm.notes}
-                  onChange={(e) => setStockForm((s) => ({ ...s, notes: e.target.value }))}
-                  placeholder="Lot shelf-life or cold-chain warehouse notes..."
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={assignedLeads.length === 0}
-                className="w-full py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg"
-              >
-                Log Stock &amp; Pricing Enquiry
-              </button>
-            </form>
-          </section>
-
-          <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200">
+          {/* Submitted Stock & Pricing Verification History */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <h2 className="font-display font-semibold text-base text-slate-900">
-                Submitted Stock &amp; Pricing Enquiries
+                Submitted Stock &amp; Pricing Verification Requests
               </h2>
+              <span className="text-[11px] font-medium text-amber-800">
+                Demo Data · Live ERP Integration Pending
+              </span>
             </div>
             <div className="divide-y divide-slate-200">
               {stockEnquiries.length === 0 ? (
-                <div className="p-6 text-sm text-slate-500">No stock enquiries logged yet.</div>
+                <div className="p-6 text-sm text-slate-500">
+                  No stock and pricing verification requests submitted yet.
+                </div>
               ) : (
-                stockEnquiries.map((se) => (
-                  <div key={se.id} className="p-4">
-                    <div className="flex items-start justify-between gap-4">
-                      <div>
-                        <p className="text-sm font-semibold text-slate-900">{se.productName}</p>
-                        <p className="text-xs text-slate-500 mt-0.5">
-                          Qty <span className="font-mono-tabular">{se.requestedQuantity}</span> ·{' '}
-                          {se.deliveryTerritory} · Urgency: {se.urgency}
-                        </p>
-                        {se.notes && <p className="text-xs text-slate-600 mt-1">{se.notes}</p>}
+                stockEnquiries.map((se) => {
+                  const badge = getVerificationBadge(se.verificationStatus);
+                  return (
+                    <div key={se.id} className="p-4 space-y-2">
+                      <div className="flex items-start justify-between gap-4">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono-tabular text-xs font-semibold text-blue-700">
+                              Inquiry #{se.inquiryId ?? '—'}
+                              {se.referenceCode ? ` · ${se.referenceCode}` : ''}
+                            </span>
+                            {se.orgName && (
+                              <span className="text-xs font-semibold text-slate-800">
+                                {se.orgName}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-sm font-semibold text-slate-900 mt-0.5">
+                            {se.productName}
+                            {se.sku && (
+                              <span className="ml-2 font-mono-tabular text-xs font-normal text-blue-700">
+                                ({se.sku})
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Qty{' '}
+                            <span className="font-mono-tabular">
+                              {se.requestedQuantity.toLocaleString()}
+                            </span>{' '}
+                            {se.unitOfMeasure || ''} · {se.deliveryTerritory} · Urgency:{' '}
+                            <span className="capitalize">{se.urgency}</span> · Submitted{' '}
+                            <span className="font-mono-tabular">
+                              {new Date(se.createdAt).toLocaleString()}
+                            </span>
+                          </p>
+                          {se.notes && (
+                            <p className="text-xs text-slate-600 mt-1">Your note: {se.notes}</p>
+                          )}
+                        </div>
+                        <span
+                          className={`px-2.5 py-0.5 text-xs font-semibold rounded border whitespace-nowrap ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
                       </div>
-                      <span className="text-xs font-medium text-amber-700 whitespace-nowrap">
-                        {se.erpStatus.replace(/_/g, ' ')}
-                      </span>
+                      {se.responseNotes && (
+                        <div
+                          className={`p-2.5 rounded-lg border text-xs ${
+                            se.verificationStatus === 'verified'
+                              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
+                              : se.verificationStatus === 'rejected'
+                              ? 'bg-red-50/70 border-red-200 text-red-900'
+                              : 'bg-amber-50/80 border-amber-200 text-amber-950'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold">
+                              Manager Comments
+                              {se.reviewedByName ? ` (${se.reviewedByName})` : ''}:
+                            </span>
+                            {se.reviewedAt && (
+                              <span className="font-mono-tabular text-[11px] opacity-80">
+                                {new Date(se.reviewedAt).toLocaleString()}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5">{se.responseNotes}</p>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </section>
-          </div>
         </div>
       ) : (
         /* Quotation Requests */
@@ -1174,112 +1599,202 @@ export function SalesRepPortal({ user, onLogout }: SalesRepPortalProps) {
               Submit Quotation Request to Manager
             </h2>
             <p className="text-xs text-slate-600 mt-1 pb-4 border-b border-slate-200">
-              Uses matched demo catalog values when confirmed. Manager approval authorizes commercial
-              quotation terms only and is not a confirmed order (live ERP integration pending).
+              Linked directly to the lead&apos;s original inquiry and matched catalog product.
+              Manager approval authorizes commercial quotation terms only and is not a confirmed
+              order.
             </p>
 
-            {quoteForm.productId && (
-              <div className="mt-4 p-3 rounded-lg bg-blue-50/70 border border-blue-200 text-xs space-y-1">
-                <p className="font-semibold text-blue-900">
-                  Matched Demo Catalog Pricing Attached
-                </p>
-                <p className="text-blue-800">
-                  Demo Unit Price:{' '}
-                  <span className="font-mono-tabular font-semibold">
-                    {quoteForm.matchedUnitPrice !== null
-                      ? `$${quoteForm.matchedUnitPrice.toLocaleString()}`
-                      : 'Pending verification'}
-                  </span>{' '}
-                  · Est. Order Value:{' '}
-                  <span className="font-mono-tabular font-semibold">
-                    {quoteForm.matchedUnitPrice !== null
-                      ? `$${(quoteForm.matchedUnitPrice * Math.max(1, Number(quoteForm.requestedQuantity) || 0)).toLocaleString()}`
-                      : 'Pending verification'}
-                  </span>
-                </p>
-              </div>
-            )}
+            {(() => {
+              const quoteInqIdNum = Number(quoteForm.inquiryId);
+              const quoteLeadIdNum = Number(quoteForm.leadId);
+              const matchedVerFromDetail =
+                stockInquiryDetail &&
+                (stockInquiryDetail.inquiry.id === quoteInqIdNum ||
+                  (!quoteInqIdNum && stockInquiryDetail.inquiry.leadId === quoteLeadIdNum))
+                  ? stockInquiryDetail.latestVerification
+                  : null;
+              const matchedVerFromList =
+                stockEnquiries.find((se) =>
+                  quoteInqIdNum
+                    ? se.inquiryId === quoteInqIdNum ||
+                      (se.inquiryId === null && se.leadId === quoteLeadIdNum)
+                    : se.leadId === quoteLeadIdNum
+                ) ?? null;
+              const activeQuoteVer = matchedVerFromDetail ?? matchedVerFromList;
+              const isQuoteVerified = activeQuoteVer?.verificationStatus === 'verified';
+              const activeQuoteBadge = getVerificationBadge(activeQuoteVer?.verificationStatus);
 
-            <form onSubmit={handleSubmitQuotation} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Assigned Lead
-                </label>
-                <select
-                  required
-                  value={quoteForm.leadId}
-                  onChange={(e) => setQuoteForm((s) => ({ ...s, leadId: e.target.value }))}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                >
-                  {assignedLeads.map((l) => (
-                    <option key={l.leadId} value={l.leadId}>
-                      {l.orgName} ({l.therapeuticArea})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Product Summary
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={quoteForm.productSummary}
-                  onChange={(e) => setQuoteForm((s) => ({ ...s, productSummary: e.target.value }))}
-                  placeholder="e.g. OncoShield Mab-400 Concentrate (450 Vials)"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Requested Quantity
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  required
-                  value={quoteForm.requestedQuantity}
-                  onChange={(e) =>
-                    setQuoteForm((s) => ({ ...s, requestedQuantity: e.target.value }))
-                  }
-                  className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Proposed Delivery &amp; Commercial Terms
-                </label>
-                <textarea
-                  rows={2}
-                  required
-                  value={quoteForm.proposedTerms}
-                  onChange={(e) => setQuoteForm((s) => ({ ...s, proposedTerms: e.target.value }))}
-                  placeholder="e.g. Staggered cold-chain delivery, Net-45 institutional payment terms"
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Commercial Justification for Manager
-                </label>
-                <textarea
-                  rows={2}
-                  required
-                  value={quoteForm.justification}
-                  onChange={(e) => setQuoteForm((s) => ({ ...s, justification: e.target.value }))}
-                  placeholder="Explain institutional commitment, tender timeline, or volume tier..."
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={assignedLeads.length === 0}
-                className="w-full py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-lg"
-              >
-                Submit Quotation Request
-              </button>
-            </form>
+              return (
+                <>
+                  {quoteForm.inquiryId && (
+                    <div className="mt-4 p-3 rounded-lg bg-blue-50/70 border border-blue-200 text-xs space-y-1">
+                      <p className="font-semibold text-blue-900">
+                        Linked Inquiry:{' '}
+                        <span className="font-mono-tabular">
+                          {quoteForm.inquiryReferenceCode || `Inquiry #${quoteForm.inquiryId}`} (ID #
+                          {quoteForm.inquiryId})
+                        </span>
+                        {quoteForm.matchedSku ? ` · SKU ${quoteForm.matchedSku}` : ''}
+                      </p>
+                      <p className="text-blue-800">
+                        Demo Unit Price:{' '}
+                        <span className="font-mono-tabular font-semibold">
+                          {quoteForm.matchedUnitPrice !== null
+                            ? `$${quoteForm.matchedUnitPrice.toLocaleString()}`
+                            : 'Pending Verification'}
+                        </span>{' '}
+                        · Est. Order Value:{' '}
+                        <span className="font-mono-tabular font-semibold">
+                          {quoteForm.matchedUnitPrice !== null
+                            ? `$${(quoteForm.matchedUnitPrice * Math.max(1, Number(quoteForm.requestedQuantity) || 0)).toLocaleString()}`
+                            : 'Pending Verification'}
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-amber-800">
+                        Demo Data Only · Live ERP Integration Pending
+                      </p>
+                    </div>
+                  )}
+
+                  {!isQuoteVerified ? (
+                    <div className="mt-4 p-3.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold">
+                          Stock &amp; Pricing Verification Required
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${activeQuoteBadge.className}`}
+                        >
+                          {activeQuoteBadge.label}
+                        </span>
+                      </div>
+                      <p>
+                        You can submit a quotation request only after a Commercial Manager marks
+                        this inquiry&apos;s Stock &amp; Pricing verification request as{' '}
+                        <strong>Verified</strong>.
+                      </p>
+                      {activeQuoteVer?.responseNotes && (
+                        <p className="pt-1 border-t border-amber-200">
+                          <strong>Manager Comment:</strong> {activeQuoteVer.responseNotes}
+                        </p>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (quoteForm.leadId) {
+                            handleSelectStockLead(quoteForm.leadId);
+                          }
+                          setActiveTab('stock');
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 rounded-md"
+                      >
+                        Go to Stock &amp; Pricing Verification
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="mt-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900">
+                      <span className="font-semibold">Stock &amp; Pricing Verified</span>
+                      {activeQuoteVer?.reviewedByName
+                        ? ` by ${activeQuoteVer.reviewedByName}`
+                        : ''}
+                      {activeQuoteVer?.reviewedAt
+                        ? ` on ${new Date(activeQuoteVer.reviewedAt).toLocaleString()}`
+                        : ''}
+                      . Ready to submit quotation request.
+                    </div>
+                  )}
+
+                  <form onSubmit={handleSubmitQuotation} className="mt-4 space-y-4">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Assigned Lead
+                      </label>
+                      <select
+                        required
+                        value={quoteForm.leadId}
+                        onChange={(e) => handleSelectQuoteLead(e.target.value)}
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                      >
+                        {assignedLeads.map((l) => (
+                          <option key={l.leadId} value={l.leadId}>
+                            {l.orgName} ({l.therapeuticArea})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Matched Catalog Product Summary
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={quoteForm.productSummary}
+                        onChange={(e) =>
+                          setQuoteForm((s) => ({ ...s, productSummary: e.target.value }))
+                        }
+                        placeholder="Loaded from matched inquiry product"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-slate-50"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Requested Quantity (From Saved Inquiry)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        required
+                        value={quoteForm.requestedQuantity}
+                        onChange={(e) =>
+                          setQuoteForm((s) => ({ ...s, requestedQuantity: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Proposed Delivery &amp; Commercial Terms
+                      </label>
+                      <textarea
+                        rows={2}
+                        required
+                        value={quoteForm.proposedTerms}
+                        onChange={(e) =>
+                          setQuoteForm((s) => ({ ...s, proposedTerms: e.target.value }))
+                        }
+                        placeholder="e.g. Staggered cold-chain delivery, Net-45 institutional payment terms"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">
+                        Commercial Justification for Manager
+                      </label>
+                      <textarea
+                        rows={2}
+                        required
+                        value={quoteForm.justification}
+                        onChange={(e) =>
+                          setQuoteForm((s) => ({ ...s, justification: e.target.value }))
+                        }
+                        placeholder="Explain institutional commitment, tender timeline, or volume tier..."
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={assignedLeads.length === 0 || !isQuoteVerified}
+                      className="w-full py-2.5 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:bg-slate-300 disabled:text-slate-600 disabled:cursor-not-allowed rounded-lg"
+                    >
+                      {isQuoteVerified
+                        ? 'Submit Quotation Request'
+                        : 'Verification Required Before Quoting'}
+                    </button>
+                  </form>
+                </>
+              );
+            })()}
           </section>
 
           <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl overflow-hidden">

@@ -58,7 +58,7 @@ async function runIdempotentSeed(): Promise<void> {
     return;
   }
 
-  // Seed Pharmaceutical Product Catalog (clearly flagged as demo data; live ERP sync remains pending)
+  // Seed Pharmaceutical Product Catalog
   await db
     .insert(products)
     .values([
@@ -74,7 +74,7 @@ async function runIdempotentSeed(): Promise<void> {
         verifiedSellingPrice: 1250,
         verifiedUnitCost: 720,
         pricingSource: 'demo_verified',
-        erpStatus: 'Demo Catalog (Live ERP Pending)',
+        erpStatus: 'Active Catalog',
         isDemoData: true,
       },
       {
@@ -89,7 +89,7 @@ async function runIdempotentSeed(): Promise<void> {
         verifiedSellingPrice: 85,
         verifiedUnitCost: 50,
         pricingSource: 'demo_verified',
-        erpStatus: 'Demo Catalog (Live ERP Pending)',
+        erpStatus: 'Active Catalog',
         isDemoData: true,
       },
       {
@@ -104,7 +104,7 @@ async function runIdempotentSeed(): Promise<void> {
         verifiedSellingPrice: 640,
         verifiedUnitCost: null,
         pricingSource: 'demo_verified',
-        erpStatus: 'Demo Price (Cost & ERP Pending)',
+        erpStatus: 'Price Set (Cost Pending)',
         isDemoData: true,
       },
       {
@@ -119,7 +119,7 @@ async function runIdempotentSeed(): Promise<void> {
         verifiedSellingPrice: 920,
         verifiedUnitCost: 510,
         pricingSource: 'demo_verified',
-        erpStatus: 'Demo Catalog (Live ERP Pending)',
+        erpStatus: 'Active Catalog',
         isDemoData: true,
       },
       {
@@ -134,7 +134,7 @@ async function runIdempotentSeed(): Promise<void> {
         verifiedSellingPrice: null,
         verifiedUnitCost: null,
         pricingSource: 'pending_pricing',
-        erpStatus: 'Pending ERP Sync',
+        erpStatus: 'Pending Verification',
         isDemoData: true,
       },
       {
@@ -149,14 +149,14 @@ async function runIdempotentSeed(): Promise<void> {
         verifiedSellingPrice: null,
         verifiedUnitCost: null,
         pricingSource: 'pending_pricing',
-        erpStatus: 'Pending ERP Sync',
+        erpStatus: 'Pending Verification',
         isDemoData: true,
       },
     ])
     .returning();
 
   // Seed Staff Demo Accounts (passwordHash null until claimed on first login or via env)
-  const [managerUser, repUser1, repUser2] = await db
+  const [managerUser, repUser1, repUser2, repUser3] = await db
     .insert(users)
     .values([
       {
@@ -180,10 +180,17 @@ async function runIdempotentSeed(): Promise<void> {
         passwordHash: null,
         isDemo: true,
       },
+      {
+        roleId: repRoleId,
+        fullName: 'Aarav Mehta',
+        email: 'aarav.mehta@pharmalead.demo',
+        passwordHash: null,
+        isDemo: true,
+      },
     ])
     .returning();
 
-  const [rep1, rep2] = await db
+  const [rep1, rep2, rep3] = await db
     .insert(representatives)
     .values([
       {
@@ -197,6 +204,13 @@ async function runIdempotentSeed(): Promise<void> {
         userId: repUser2.id,
         territory: 'Bangalore, India',
         therapeuticExpertise: 'Molecular Diagnostics, Infectious Disease, Pulmonology',
+        maxCapacity: 12,
+        availabilityStatus: 'available',
+      },
+      {
+        userId: repUser3.id,
+        territory: 'Mumbai, India',
+        therapeuticExpertise: 'Cardiology, Oncology, Hospital Anti-Infectives',
         maxCapacity: 12,
         availabilityStatus: 'available',
       },

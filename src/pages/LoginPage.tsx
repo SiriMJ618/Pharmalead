@@ -52,6 +52,12 @@ const DEMO_ACCOUNTS = [
     detail: 'Marcus Chen · Bangalore, India assigned leads',
   },
   {
+    label: 'Sales Rep — Mumbai (Demo)',
+    email: 'aarav.mehta@pharmalead.demo',
+    role: 'Sales Representative',
+    detail: 'Aarav Mehta · Mumbai, India assigned leads',
+  },
+  {
     label: 'Lead Organisation (Demo)',
     email: 'procurement@meridianhospital.demo',
     role: 'Lead (Hospital)',

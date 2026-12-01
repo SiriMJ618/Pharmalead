@@ -59,8 +59,8 @@ const CHAT_STEPS: {
   {
     key: 'territory',
     prompt: 'Which delivery territory or region should fulfill this request?',
-    placeholder: 'e.g. Shimoga, India or Bangalore, India',
-    quickOptions: ['Shimoga, India', 'Bangalore, India'],
+    placeholder: 'e.g. Shimoga, India, Bangalore, India, or Mumbai, India',
+    quickOptions: ['Shimoga, India', 'Bangalore, India', 'Mumbai, India'],
   },
   {
     key: 'quantity',

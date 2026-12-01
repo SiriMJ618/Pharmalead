@@ -1342,11 +1342,55 @@ apiRouter.get(
         .where(eq(followUps.representativeId, repId))
         .orderBy(desc(followUps.createdAt));
 
-      const repStockEnquiries = await db
+      const repStockEnquiriesRaw = await db
         .select()
         .from(stockEnquiries)
         .where(eq(stockEnquiries.representativeId, repId))
-        .orderBy(desc(stockEnquiries.createdAt));
+        .orderBy(desc(stockEnquiries.createdAt), desc(stockEnquiries.id));
+
+      const reviewerUserIds = Array.from(
+        new Set(
+          repStockEnquiriesRaw
+            .map((se) => se.reviewedByUserId)
+            .filter((uid): uid is number => typeof uid === 'number' && uid > 0)
+        )
+      );
+      const reviewerUsers =
+        reviewerUserIds.length > 0
+          ? await db
+              .select({ id: users.id, fullName: users.fullName })
+              .from(users)
+              .where(inArray(users.id, reviewerUserIds))
+          : [];
+      const reviewerNameById = new Map(reviewerUsers.map((u) => [u.id, u.fullName]));
+      const assignmentByLeadId = new Map(activeAssignments.map((a) => [a.leadId, a]));
+      const inquiryById = new Map(repInquiries.map((inq) => [inq.id, inq]));
+      const productById = new Map(catalogProducts.map((p) => [p.id, p]));
+
+      const repStockEnquiries = repStockEnquiriesRaw.map((se) => {
+        const linkedInq =
+          (se.inquiryId ? inquiryById.get(se.inquiryId) : null) ??
+          inquiryByLeadId.get(se.leadId) ??
+          null;
+        const linkedProd =
+          (se.productId ? productById.get(se.productId) : null) ??
+          (linkedInq?.productId ? productById.get(linkedInq.productId) : null) ??
+          null;
+        const assignedLead = assignmentByLeadId.get(se.leadId);
+        return {
+          ...se,
+          inquiryId: se.inquiryId ?? linkedInq?.id ?? null,
+          referenceCode: linkedInq?.referenceCode ?? null,
+          orgName: assignedLead?.orgName ?? null,
+          sku: linkedProd?.sku ?? linkedInq?.requestedSku ?? null,
+          unitOfMeasure: linkedProd?.unitOfMeasure ?? linkedInq?.unit ?? null,
+          demoStockAvailable: linkedProd?.availableStockQuantity ?? null,
+          demoUnitSellingPrice: linkedProd?.verifiedSellingPrice ?? null,
+          reviewedByName: se.reviewedByUserId
+            ? reviewerNameById.get(se.reviewedByUserId) ?? null
+            : null,
+        };
+      });
 
       const repQuotations = await db
         .select()
@@ -1536,6 +1580,190 @@ apiRouter.post(
   }
 );
 
+function deriveUrgencyFromInquiry(
+  purchaseIntent: string,
+  expectedTimeline: string
+): 'standard' | 'priority' | 'urgent' {
+  const intent = (purchaseIntent || '').trim().toLowerCase();
+  const timeline = (expectedTimeline || '').trim().toLowerCase();
+
+  if (
+    intent === 'urgent_procurement' ||
+    timeline.includes('14 days') ||
+    timeline.includes('7 days') ||
+    timeline.includes('immediate') ||
+    timeline.includes('urgent') ||
+    timeline.includes('asap')
+  ) {
+    return 'urgent';
+  }
+  if (
+    intent === 'budget_approved' ||
+    intent === 'annual_contract' ||
+    timeline.includes('30 days')
+  ) {
+    return 'priority';
+  }
+  return 'standard';
+}
+
+// Fetch a saved inquiry by inquiry ID with automatic SKU/name+formulation catalog match & demo stock/pricing
+apiRouter.get(
+  '/rep/inquiries/:id/stock-pricing',
+  requireAuth,
+  requireRole('sales_rep'),
+  async (req: AuthRequest, res) => {
+    try {
+      const repId = req.authUser!.representativeId;
+      const inquiryId = Number(req.params.id);
+      if (!repId || !Number.isInteger(inquiryId) || inquiryId <= 0) {
+        res.status(400).json({ error: 'Valid inquiry ID is required.' });
+        return;
+      }
+
+      const rows = await db
+        .select({
+          inquiry: inquiries,
+          orgName: organisations.name,
+        })
+        .from(inquiries)
+        .innerJoin(organisations, eq(inquiries.organisationId, organisations.id))
+        .where(eq(inquiries.id, inquiryId));
+
+      const row = rows[0];
+      if (!row) {
+        res.status(404).json({ error: 'Inquiry not found.' });
+        return;
+      }
+
+      const owns = await verifyRepLeadOwnership(row.inquiry.leadId, repId);
+      if (!owns) {
+        res.status(403).json({ error: 'You may only access inquiries for leads assigned to you.' });
+        return;
+      }
+
+      const catalogProducts = await db
+        .select({
+          id: products.id,
+          sku: products.sku,
+          name: products.name,
+          formulation: products.formulation,
+          category: products.category,
+          therapeuticArea: products.therapeuticArea,
+          unitOfMeasure: products.unitOfMeasure,
+          regulatoryClass: products.regulatoryClass,
+          availableStockQuantity: products.availableStockQuantity,
+          verifiedSellingPrice: products.verifiedSellingPrice,
+          pricingSource: products.pricingSource,
+          erpStatus: products.erpStatus,
+          isDemoData: products.isDemoData,
+          updatedAt: products.updatedAt,
+        })
+        .from(products)
+        .where(eq(products.isActive, true))
+        .orderBy(desc(products.updatedAt), asc(products.id));
+
+      const inq = row.inquiry;
+      const catalogMatch = matchCatalogProduct(
+        {
+          productId: inq.productId,
+          requestedSku: inq.requestedSku,
+          productInterest: inq.productInterest,
+          productCategory: inq.productCategory,
+          therapeuticArea: inq.therapeuticArea,
+          businessRequirements: inq.businessRequirements,
+          quantity: inq.quantity,
+        },
+        catalogProducts
+      );
+
+      const confirmedProd =
+        catalogMatch.status === 'sku_matched' ? catalogMatch.product : null;
+      const urgency = deriveUrgencyFromInquiry(inq.purchaseIntent, inq.expectedTimeline);
+
+      // Load the latest Stock & Pricing Verification request for this saved inquiry
+      let verificationRows = await db
+        .select()
+        .from(stockEnquiries)
+        .where(eq(stockEnquiries.inquiryId, inq.id))
+        .orderBy(desc(stockEnquiries.createdAt), desc(stockEnquiries.id))
+        .limit(1);
+
+      if (!verificationRows[0]) {
+        verificationRows = await db
+          .select()
+          .from(stockEnquiries)
+          .where(and(eq(stockEnquiries.leadId, inq.leadId), isNull(stockEnquiries.inquiryId)))
+          .orderBy(desc(stockEnquiries.createdAt), desc(stockEnquiries.id))
+          .limit(1);
+      }
+
+      const rawVerification = verificationRows[0] ?? null;
+      let latestVerification = null;
+      if (rawVerification) {
+        let reviewedByName: string | null = null;
+        if (rawVerification.reviewedByUserId) {
+          const revRows = await db
+            .select({ fullName: users.fullName })
+            .from(users)
+            .where(eq(users.id, rawVerification.reviewedByUserId));
+          reviewedByName = revRows[0]?.fullName ?? null;
+        }
+        const verProd =
+          catalogProducts.find((p) => p.id === (rawVerification.productId ?? confirmedProd?.id)) ??
+          confirmedProd ??
+          null;
+        latestVerification = {
+          ...rawVerification,
+          inquiryId: rawVerification.inquiryId ?? inq.id,
+          referenceCode: inq.referenceCode,
+          orgName: row.orgName,
+          sku: verProd?.sku ?? inq.requestedSku ?? null,
+          unitOfMeasure: verProd?.unitOfMeasure ?? inq.unit,
+          demoStockAvailable: verProd?.availableStockQuantity ?? null,
+          demoUnitSellingPrice: verProd?.verifiedSellingPrice ?? null,
+          reviewedByName,
+        };
+      }
+
+      const canProceedToQuotation = Boolean(
+        latestVerification && latestVerification.verificationStatus === 'verified'
+      );
+
+      res.json({
+        inquiry: {
+          id: inq.id,
+          referenceCode: inq.referenceCode,
+          leadId: inq.leadId,
+          orgId: inq.organisationId,
+          orgName: row.orgName,
+          productId: confirmedProd ? confirmedProd.id : inq.productId,
+          requestedSku: confirmedProd ? confirmedProd.sku : inq.requestedSku,
+          productName: confirmedProd ? confirmedProd.name : inq.productInterest,
+          inquiryProductInterest: inq.productInterest,
+          formulation: confirmedProd ? confirmedProd.formulation : null,
+          productCategory: confirmedProd ? confirmedProd.category : inq.productCategory,
+          therapeuticArea: inq.therapeuticArea,
+          requestedQuantity: inq.quantity,
+          unitOfMeasure: confirmedProd ? confirmedProd.unitOfMeasure : inq.unit,
+          deliveryTerritory: inq.territory,
+          urgency,
+          purchaseIntent: inq.purchaseIntent,
+          expectedTimeline: inq.expectedTimeline,
+          businessRequirements: inq.businessRequirements,
+          status: inq.status,
+        },
+        catalogMatch,
+        latestVerification,
+        canProceedToQuotation,
+      });
+    } catch (err) {
+      console.error('Fetch inquiry stock-pricing error:', err);
+      res.status(500).json({ error: 'Failed to retrieve saved inquiry stock and pricing details.' });
+    }
+  }
+);
+
 apiRouter.patch(
   '/rep/leads/:id/stage',
   requireAuth,
@@ -1662,19 +1890,87 @@ apiRouter.post(
   async (req: AuthRequest, res) => {
     try {
       const repId = req.authUser!.representativeId;
-      const leadId = Number(req.body?.leadId);
-      const productName = cleanText(req.body?.productName, 160);
-      const requestedQuantity = Number(req.body?.requestedQuantity);
-      const deliveryTerritory = cleanText(req.body?.deliveryTerritory, 120);
-      const urgency = ['standard', 'priority', 'urgent'].includes(req.body?.urgency)
+      const inquiryId = parseOptionalPositiveInt(req.body?.inquiryId);
+      let leadId = Number(req.body?.leadId);
+      let productName = cleanText(req.body?.productName, 160);
+      let requestedQuantity = Number(req.body?.requestedQuantity);
+      let deliveryTerritory = cleanText(req.body?.deliveryTerritory, 120);
+      let urgency = ['standard', 'priority', 'urgent'].includes(req.body?.urgency)
         ? req.body.urgency
-        : 'standard';
+        : '';
       const notes = cleanText(req.body?.notes, 500);
-      const productId = parseOptionalPositiveInt(req.body?.productId);
+      let productId = parseOptionalPositiveInt(req.body?.productId);
+
+      if (!repId) {
+        res.status(403).json({ error: 'Representative profile not configured.' });
+        return;
+      }
+
+      // If inquiryId is provided, hydrate directly from the saved PostgreSQL inquiry
+      if (inquiryId !== null) {
+        const inqRows = await db.select().from(inquiries).where(eq(inquiries.id, inquiryId));
+        const savedInq = inqRows[0];
+        if (!savedInq) {
+          res.status(404).json({ error: 'Saved inquiry not found.' });
+          return;
+        }
+        leadId = savedInq.leadId;
+
+        const ownsInquiry = await verifyRepLeadOwnership(leadId, repId);
+        if (!ownsInquiry) {
+          res.status(403).json({ error: 'You may only submit stock enquiries for assigned leads.' });
+          return;
+        }
+
+        const catalogProducts = await db
+          .select({
+            id: products.id,
+            sku: products.sku,
+            name: products.name,
+            formulation: products.formulation,
+            category: products.category,
+            therapeuticArea: products.therapeuticArea,
+            unitOfMeasure: products.unitOfMeasure,
+            regulatoryClass: products.regulatoryClass,
+            availableStockQuantity: products.availableStockQuantity,
+            verifiedSellingPrice: products.verifiedSellingPrice,
+            pricingSource: products.pricingSource,
+            erpStatus: products.erpStatus,
+            isDemoData: products.isDemoData,
+            updatedAt: products.updatedAt,
+          })
+          .from(products)
+          .where(eq(products.isActive, true));
+
+        const match = matchCatalogProduct(
+          {
+            productId: savedInq.productId,
+            requestedSku: savedInq.requestedSku,
+            productInterest: savedInq.productInterest,
+            productCategory: savedInq.productCategory,
+            therapeuticArea: savedInq.therapeuticArea,
+            businessRequirements: savedInq.businessRequirements,
+            quantity: savedInq.quantity,
+          },
+          catalogProducts
+        );
+
+        const matchedProd = match.status === 'sku_matched' ? match.product : null;
+        productId = productId ?? matchedProd?.id ?? savedInq.productId ?? null;
+        productName = productName || matchedProd?.name || savedInq.productInterest;
+        requestedQuantity =
+          Number.isFinite(requestedQuantity) && requestedQuantity > 0
+            ? requestedQuantity
+            : savedInq.quantity;
+        deliveryTerritory = deliveryTerritory || savedInq.territory;
+        urgency = urgency || deriveUrgencyFromInquiry(savedInq.purchaseIntent, savedInq.expectedTimeline);
+      } else {
+        urgency = urgency || 'standard';
+      }
 
       if (
-        !repId ||
         !Number.isInteger(leadId) ||
+        leadId <= 0 ||
         !productName ||
         !Number.isFinite(requestedQuantity) ||
         requestedQuantity <= 0 ||
@@ -1690,10 +1986,32 @@ apiRouter.post(
         return;
       }
 
+      let resolvedInquiryId = inquiryId;
+      let inquiryRefLabel = '';
+      if (resolvedInquiryId === null) {
+        const latestInqRows = await db
+          .select({ id: inquiries.id, referenceCode: inquiries.referenceCode })
+          .from(inquiries)
+          .where(eq(inquiries.leadId, leadId))
+          .orderBy(desc(inquiries.createdAt), desc(inquiries.id))
+          .limit(1);
+        if (latestInqRows[0]) {
+          resolvedInquiryId = latestInqRows[0].id;
+          inquiryRefLabel = latestInqRows[0].referenceCode;
+        }
+      } else {
+        const refRows = await db
+          .select({ referenceCode: inquiries.referenceCode })
+          .from(inquiries)
+          .where(eq(inquiries.id, resolvedInquiryId));
+        inquiryRefLabel = refRows[0]?.referenceCode ?? '';
+      }
+
       const inserted = await db
         .insert(stockEnquiries)
         .values({
           leadId,
+          inquiryId: resolvedInquiryId,
           representativeId: repId,
           productId,
           productName,
@@ -1702,10 +2020,42 @@ apiRouter.post(
           urgency,
           notes,
           erpStatus: 'pending_erp_integration',
+          verificationStatus: 'pending',
         })
         .returning();
 
-      res.status(201).json({ stockEnquiry: inserted[0] });
+      const createdEnquiry = inserted[0];
+
+      // Notify Commercial Managers that a new Stock & Pricing Verification request is pending review
+      const orgRows = await db
+        .select({ orgName: organisations.name })
+        .from(leads)
+        .innerJoin(organisations, eq(leads.organisationId, organisations.id))
+        .where(eq(leads.id, leadId));
+      const orgName = orgRows[0]?.orgName ?? `Lead #${leadId}`;
+
+      const managerRoleRows = await db
+        .select({ id: roles.id })
+        .from(roles)
+        .where(eq(roles.code, 'manager'));
+      if (managerRoleRows[0]) {
+        const mgrUsers = await db
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.roleId, managerRoleRows[0].id));
+        for (const mgr of mgrUsers) {
+          await db.insert(notifications).values({
+            userId: mgr.id,
+            title: `Stock & Pricing Verification Requested: ${orgName}`,
+            message: `${req.authUser!.fullName} submitted a demo stock & pricing verification request for ${productName} (Qty ${Math.round(requestedQuantity)}${inquiryRefLabel ? `, ${inquiryRefLabel}` : ''}). Live ERP integration pending.`,
+            category: 'stock_verification',
+            relatedEntityType: 'stock_enquiry',
+            relatedEntityId: createdEnquiry.id,
+          });
+        }
+      }
+
+      res.status(201).json({ stockEnquiry: createdEnquiry });
     } catch (err) {
       console.error('Create stock enquiry error:', err);
       res.status(500).json({ error: 'Failed to submit stock and pricing enquiry.' });
@@ -1721,13 +2071,13 @@ apiRouter.post(
     try {
       const repId = req.authUser!.representativeId;
       const leadId = Number(req.body?.leadId);
-      const inquiryId = parseOptionalPositiveInt(req.body?.inquiryId);
-      const productId = parseOptionalPositiveInt(req.body?.productId);
-      const productSummary = cleanText(req.body?.productSummary, 220);
-      const requestedQuantity = Number(req.body?.requestedQuantity);
+      let inquiryId = parseOptionalPositiveInt(req.body?.inquiryId);
+      let productId = parseOptionalPositiveInt(req.body?.productId);
+      let productSummary = cleanText(req.body?.productSummary, 220);
+      let requestedQuantity = Number(req.body?.requestedQuantity);
       const proposedTerms = cleanText(req.body?.proposedTerms, 500);
       const justification = cleanText(req.body?.justification, 600);
-      const catalogMatchType = ['sku_match', 'confirmed_suggestion', 'manual'].includes(
+      let catalogMatchType = ['sku_match', 'confirmed_suggestion', 'manual'].includes(
         req.body?.catalogMatchType
       )
         ? req.body.catalogMatchType
@@ -1735,16 +2085,8 @@ apiRouter.post(
         ? 'sku_match'
         : 'manual';
 
-      if (
-        !repId ||
-        !Number.isInteger(leadId) ||
-        !productSummary ||
-        !Number.isFinite(requestedQuantity) ||
-        requestedQuantity <= 0 ||
-        !proposedTerms ||
-        !justification
-      ) {
-        res.status(400).json({ error: 'All quotation request fields are required.' });
+      if (!repId || !Number.isInteger(leadId) || leadId <= 0 || !proposedTerms || !justification) {
+        res.status(400).json({ error: 'Lead, proposed commercial terms, and justification are required.' });
         return;
       }
 
@@ -1754,10 +2096,97 @@ apiRouter.post(
         return;
       }
 
+      // Resolve and verify the original saved inquiry in PostgreSQL
+      let linkedInquiry: typeof inquiries.$inferSelect | null = null;
+      if (inquiryId !== null) {
+        const inqRows = await db
+          .select()
+          .from(inquiries)
+          .where(and(eq(inquiries.id, inquiryId), eq(inquiries.leadId, leadId)));
+        if (!inqRows[0]) {
+          res.status(400).json({ error: 'Selected inquiry does not belong to this assigned lead.' });
+          return;
+        }
+        linkedInquiry = inqRows[0];
+      } else {
+        const latestInqRows = await db
+          .select()
+          .from(inquiries)
+          .where(eq(inquiries.leadId, leadId))
+          .orderBy(desc(inquiries.createdAt))
+          .limit(1);
+        if (latestInqRows[0]) {
+          linkedInquiry = latestInqRows[0];
+          inquiryId = linkedInquiry.id;
+        }
+      }
+
+      if (linkedInquiry) {
+        if (!Number.isFinite(requestedQuantity) || requestedQuantity <= 0) {
+          requestedQuantity = linkedInquiry.quantity;
+        }
+        if (productId === null && linkedInquiry.productId !== null) {
+          productId = linkedInquiry.productId;
+          catalogMatchType = 'sku_match';
+        } else if (productId === null && linkedInquiry.requestedSku) {
+          const skuMatchRows = await db
+            .select({ id: products.id })
+            .from(products)
+            .where(and(eq(products.sku, linkedInquiry.requestedSku), eq(products.isActive, true)));
+          if (skuMatchRows[0]) {
+            productId = skuMatchRows[0].id;
+            catalogMatchType = 'sku_match';
+          }
+        }
+      }
+
+      // Enforce manager Stock & Pricing Verification before allowing quotation request
+      let latestStockVerRows =
+        inquiryId !== null
+          ? await db
+              .select({
+                id: stockEnquiries.id,
+                verificationStatus: stockEnquiries.verificationStatus,
+              })
+              .from(stockEnquiries)
+              .where(eq(stockEnquiries.inquiryId, inquiryId))
+              .orderBy(desc(stockEnquiries.createdAt), desc(stockEnquiries.id))
+              .limit(1)
+          : [];
+
+      if (!latestStockVerRows[0]) {
+        latestStockVerRows = await db
+          .select({
+            id: stockEnquiries.id,
+            verificationStatus: stockEnquiries.verificationStatus,
+          })
+          .from(stockEnquiries)
+          .where(
+            inquiryId !== null
+              ? and(eq(stockEnquiries.leadId, leadId), isNull(stockEnquiries.inquiryId))
+              : eq(stockEnquiries.leadId, leadId)
+          )
+          .orderBy(desc(stockEnquiries.createdAt), desc(stockEnquiries.id))
+          .limit(1);
+      }
+
+      if (!latestStockVerRows[0] || latestStockVerRows[0].verificationStatus !== 'verified') {
+        res.status(409).json({
+          error:
+            'Stock & pricing verification must be marked Verified by a Commercial Manager before submitting a quotation request.',
+        });
+        return;
+      }
+
       const cleanQty = Math.round(requestedQuantity);
+      if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
+        res.status(400).json({ error: 'A valid positive quantity is required.' });
+        return;
+      }
+
       let matchedUnitPrice: number | null = null;
       let estimatedOrderValue: number | null = null;
-      let pricingStatus = 'pending_erp_pricing';
+      let pricingStatus = 'pending_pricing';
 
       if (productId !== null) {
         const prodRows = await db
@@ -1769,6 +2198,9 @@ apiRouter.post(
           res.status(400).json({ error: 'Matched catalog product could not be found.' });
           return;
         }
+        if (!productSummary) {
+          productSummary = `${prod.sku} — ${prod.name} (${prod.formulation})`;
+        }
         if (
           typeof prod.verifiedSellingPrice === 'number' &&
           Number.isFinite(prod.verifiedSellingPrice) &&
@@ -1778,6 +2210,14 @@ apiRouter.post(
           estimatedOrderValue = Math.round(prod.verifiedSellingPrice * cleanQty * 100) / 100;
           pricingStatus = 'demo_catalog_matched';
         }
+      }
+
+      if (!productSummary && linkedInquiry) {
+        productSummary = linkedInquiry.productInterest;
+      }
+      if (!productSummary) {
+        res.status(400).json({ error: 'Product summary is required.' });
+        return;
       }
 
       const quotationNumber = `QT-${new Date().getFullYear()}-${String(
@@ -2033,6 +2473,83 @@ apiRouter.get(
         .where(eq(products.isActive, true))
         .orderBy(desc(products.updatedAt), asc(products.id));
 
+      const rawStockVerifications = await db
+        .select({
+          id: stockEnquiries.id,
+          leadId: stockEnquiries.leadId,
+          inquiryId: stockEnquiries.inquiryId,
+          representativeId: stockEnquiries.representativeId,
+          productId: stockEnquiries.productId,
+          productName: stockEnquiries.productName,
+          requestedQuantity: stockEnquiries.requestedQuantity,
+          deliveryTerritory: stockEnquiries.deliveryTerritory,
+          urgency: stockEnquiries.urgency,
+          notes: stockEnquiries.notes,
+          erpStatus: stockEnquiries.erpStatus,
+          verificationStatus: stockEnquiries.verificationStatus,
+          responseNotes: stockEnquiries.responseNotes,
+          reviewedByUserId: stockEnquiries.reviewedByUserId,
+          reviewedAt: stockEnquiries.reviewedAt,
+          createdAt: stockEnquiries.createdAt,
+          orgName: organisations.name,
+          repName: users.fullName,
+        })
+        .from(stockEnquiries)
+        .innerJoin(leads, eq(stockEnquiries.leadId, leads.id))
+        .innerJoin(organisations, eq(leads.organisationId, organisations.id))
+        .innerJoin(representatives, eq(stockEnquiries.representativeId, representatives.id))
+        .innerJoin(users, eq(representatives.userId, users.id))
+        .orderBy(desc(stockEnquiries.createdAt), desc(stockEnquiries.id));
+
+      const inquiryByIdMap = new Map(allInquiries.map((inq) => [inq.id, inq]));
+      const productByIdMap = new Map(allProducts.map((p) => [p.id, p]));
+      const verifierUserIds = Array.from(
+        new Set(
+          rawStockVerifications
+            .map((v) => v.reviewedByUserId)
+            .filter((uid): uid is number => typeof uid === 'number' && uid > 0)
+        )
+      );
+      const verifierUsers =
+        verifierUserIds.length > 0
+          ? await db
+              .select({ id: users.id, fullName: users.fullName })
+              .from(users)
+              .where(inArray(users.id, verifierUserIds))
+          : [];
+      const verifierNameById = new Map(verifierUsers.map((u) => [u.id, u.fullName]));
+
+      const stockVerifications = rawStockVerifications.map((se) => {
+        const linkedInq =
+          (se.inquiryId ? inquiryByIdMap.get(se.inquiryId) : null) ??
+          inquiryByLead.get(se.leadId) ??
+          null;
+        const linkedProd =
+          (se.productId ? productByIdMap.get(se.productId) : null) ??
+          (linkedInq?.productId ? productByIdMap.get(linkedInq.productId) : null) ??
+          null;
+        const demoStockAvailable = linkedProd?.availableStockQuantity ?? null;
+        const demoUnitSellingPrice = linkedProd?.verifiedSellingPrice ?? null;
+        const estimatedOrderValue =
+          demoUnitSellingPrice !== null && Number.isFinite(demoUnitSellingPrice)
+            ? Math.round(demoUnitSellingPrice * se.requestedQuantity * 100) / 100
+            : null;
+        return {
+          ...se,
+          inquiryId: se.inquiryId ?? linkedInq?.id ?? null,
+          referenceCode: linkedInq?.referenceCode ?? null,
+          sku: linkedProd?.sku ?? linkedInq?.requestedSku ?? null,
+          formulation: linkedProd?.formulation ?? null,
+          unitOfMeasure: linkedProd?.unitOfMeasure ?? linkedInq?.unit ?? null,
+          demoStockAvailable,
+          demoUnitSellingPrice,
+          estimatedOrderValue,
+          reviewedByName: se.reviewedByUserId
+            ? verifierNameById.get(se.reviewedByUserId) ?? null
+            : null,
+        };
+      });
+
       const stageCounts: Record<string, number> = {
         new_inquiry: 0,
         qualified: 0,
@@ -2052,10 +2569,15 @@ apiRouter.get(
         Provisional: enrichedLeads.filter((l) => l.isScoreProvisional).length,
       };
 
+      const pendingStockVerifications = stockVerifications.filter(
+        (v) => v.verificationStatus === 'pending' || v.verificationStatus === 'clarification_requested'
+      ).length;
+
       res.json({
         leads: enrichedLeads,
         representatives: enrichedReps,
         products: allProducts,
+        stockVerifications,
         quotations: allQuotations,
         approvals: approvalHistory,
         scoringConfig: SCORING_CONFIG,
@@ -2065,6 +2587,7 @@ apiRouter.get(
           unassignedLeads: enrichedLeads.filter((l) => !l.assignedRepId).length,
           duplicateAlerts: enrichedLeads.filter((l) => l.duplicateFlag).length,
           pendingQuotations: allQuotations.filter((q) => q.status === 'pending_approval').length,
+          pendingStockVerifications,
           stageCounts,
           scoreCategoryCounts,
         },
@@ -2241,9 +2764,9 @@ apiRouter.patch(
       const erpStatus =
         verifiedSellingPrice !== null
           ? verifiedUnitCost !== null
-            ? 'Demo Catalog (Live ERP Pending)'
-            : 'Demo Price (Cost & ERP Pending)'
-          : 'Pending ERP Sync';
+            ? 'Active Catalog'
+            : 'Price Set (Cost Pending)'
+          : 'Pending Verification';
 
       const updatedProducts = await db
         .update(products)
@@ -2364,8 +2887,8 @@ apiRouter.post(
       const pricingSource = verifiedSellingPrice !== null ? 'demo_verified' : 'pending_pricing';
       const erpStatus =
         verifiedSellingPrice !== null && availableStockQuantity !== null
-          ? 'Demo Catalog (Live ERP Pending)'
-          : 'Pending Verification (ERP Pending)';
+          ? 'Active Catalog'
+          : 'Pending Verification';
 
       const inserted = await db
         .insert(products)
@@ -2487,8 +3010,8 @@ apiRouter.patch(
       const pricingSource = verifiedSellingPrice !== null ? 'manager_verified' : 'pending_pricing';
       const erpStatus =
         verifiedSellingPrice !== null && availableStockQuantity !== null
-          ? 'Demo Catalog (Live ERP Pending)'
-          : 'Pending Verification (ERP Pending)';
+          ? 'Active Catalog'
+          : 'Pending Verification';
 
       const updatedRows = await db
         .update(products)
@@ -2690,6 +3213,131 @@ apiRouter.post(
     } catch (err) {
       console.error('Quotation decision error:', err);
       res.status(500).json({ error: 'Failed to record quotation decision.' });
+    }
+  }
+);
+
+// Commercial Manager Stock & Pricing Verification Decision (Manager-only)
+apiRouter.post(
+  '/manager/stock-verifications/:id/decision',
+  requireAuth,
+  requireRole('manager'),
+  async (req: AuthRequest, res) => {
+    try {
+      const verificationId = Number(req.params.id);
+      const decision = cleanText(req.body?.decision, 40);
+      const rawComments = cleanText(req.body?.comments, 600);
+
+      if (
+        !Number.isInteger(verificationId) ||
+        verificationId <= 0 ||
+        !['verified', 'rejected', 'clarification_requested'].includes(decision)
+      ) {
+        res.status(400).json({
+          error:
+            'Valid verification request ID and decision (verified, rejected, or clarification_requested) are required.',
+        });
+        return;
+      }
+
+      if (
+        (decision === 'rejected' || decision === 'clarification_requested') &&
+        !rawComments
+      ) {
+        res.status(400).json({
+          error:
+            decision === 'rejected'
+              ? 'Please provide a reason for rejecting this verification request.'
+              : 'Please enter the additional information requested from the salesperson.',
+        });
+        return;
+      }
+
+      const finalComments =
+        rawComments ||
+        'Demo stock and pricing reviewed and verified by Commercial Manager (demo data only — live ERP integration pending).';
+
+      const existingRows = await db
+        .select({
+          id: stockEnquiries.id,
+          leadId: stockEnquiries.leadId,
+          inquiryId: stockEnquiries.inquiryId,
+          productName: stockEnquiries.productName,
+          requestedQuantity: stockEnquiries.requestedQuantity,
+          repUserId: representatives.userId,
+          orgName: organisations.name,
+        })
+        .from(stockEnquiries)
+        .innerJoin(representatives, eq(stockEnquiries.representativeId, representatives.id))
+        .innerJoin(leads, eq(stockEnquiries.leadId, leads.id))
+        .innerJoin(organisations, eq(leads.organisationId, organisations.id))
+        .where(eq(stockEnquiries.id, verificationId));
+
+      const existing = existingRows[0];
+      if (!existing) {
+        res.status(404).json({ error: 'Stock & pricing verification request not found.' });
+        return;
+      }
+
+      const erpStatusMap: Record<string, string> = {
+        verified: 'demo_verified_erp_pending',
+        rejected: 'rejected_erp_pending',
+        clarification_requested: 'clarification_requested_erp_pending',
+      };
+
+      const reviewedAt = new Date();
+      const updated = await db
+        .update(stockEnquiries)
+        .set({
+          verificationStatus: decision,
+          responseNotes: finalComments,
+          reviewedByUserId: req.authUser!.id,
+          reviewedAt,
+          erpStatus: erpStatusMap[decision] || 'pending_erp_integration',
+        })
+        .where(eq(stockEnquiries.id, verificationId))
+        .returning();
+
+      let inquiryLabel = existing.inquiryId ? `Inquiry #${existing.inquiryId}` : `Lead #${existing.leadId}`;
+      if (existing.inquiryId) {
+        const inqRows = await db
+          .select({ referenceCode: inquiries.referenceCode })
+          .from(inquiries)
+          .where(eq(inquiries.id, existing.inquiryId));
+        if (inqRows[0]?.referenceCode) {
+          inquiryLabel = `${inqRows[0].referenceCode} (Inquiry #${existing.inquiryId})`;
+        }
+      }
+
+      const statusLabelMap: Record<string, string> = {
+        verified: 'Verified',
+        rejected: 'Rejected',
+        clarification_requested: 'Clarification Requested',
+      };
+
+      const statusLabel = statusLabelMap[decision] || decision;
+
+      await db.insert(notifications).values({
+        userId: existing.repUserId,
+        title: `Stock & Pricing ${statusLabel}: ${existing.orgName}`,
+        message:
+          decision === 'verified'
+            ? `${req.authUser!.fullName} verified demo stock & pricing for ${existing.productName} (${inquiryLabel}). You may now proceed to submit a quotation request. Manager note: ${finalComments}`
+            : `${req.authUser!.fullName} marked Stock & Pricing verification for ${existing.productName} (${inquiryLabel}) as ${statusLabel}. Manager comment: ${finalComments}`,
+        category: 'stock_verification',
+        relatedEntityType: 'stock_enquiry',
+        relatedEntityId: verificationId,
+      });
+
+      res.json({
+        stockVerification: {
+          ...updated[0],
+          reviewedByName: req.authUser!.fullName,
+        },
+      });
+    } catch (err) {
+      console.error('Stock verification decision error:', err);
+      res.status(500).json({ error: 'Failed to record stock & pricing verification decision.' });
     }
   }
 );

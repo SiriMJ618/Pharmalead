@@ -97,7 +97,21 @@ export function matchCatalogProduct(
     };
   };
 
-  // 1. Exact productId or SKU match (no confirmation required)
+  // 1. Exact SKU match against manager catalog (no confirmation required)
+  const reqSkuNorm = (inquiry.requestedSku || '').trim().toLowerCase();
+  if (reqSkuNorm) {
+    const bySku = catalog.find((p) => p.sku.trim().toLowerCase() === reqSkuNorm);
+    if (bySku) {
+      return buildResult(
+        'sku_matched',
+        false,
+        `Matched automatically by exact SKU ${bySku.sku}.`,
+        bySku
+      );
+    }
+  }
+
+  // Fallback: linked catalog productId (e.g. previously confirmed catalog match)
   if (inquiry.productId !== null) {
     const byId = catalog.find((p) => p.id === inquiry.productId);
     if (byId) {
@@ -106,19 +120,6 @@ export function matchCatalogProduct(
         false,
         `Matched automatically by catalog SKU ${byId.sku}.`,
         byId
-      );
-    }
-  }
-
-  const reqSkuNorm = (inquiry.requestedSku || '').trim().toLowerCase();
-  if (reqSkuNorm) {
-    const bySku = catalog.find((p) => p.sku.trim().toLowerCase() === reqSkuNorm);
-    if (bySku) {
-      return buildResult(
-        'sku_matched',
-        false,
-        `Matched automatically by requested SKU ${bySku.sku}.`,
-        bySku
       );
     }
   }
